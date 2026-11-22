@@ -11,6 +11,9 @@ pnpm-debug.log*
 
 auto-imports.d.ts
 components.d.ts
+<<<<<<< HEAD
 
 # 本机交接文档, 含局域网/账号等敏感信息, 只留本地
 HANDOFF.md
+=======
+>>>>>>> 884ced41021768bed2bf7e03c14e0da9ce08e010
