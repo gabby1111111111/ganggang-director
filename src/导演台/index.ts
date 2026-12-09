@@ -88,6 +88,12 @@ const TOOLS = [
   },
 ];
 
+/**
+ * 演出类工具白名单 (阶段 3): 只有这些工具才登记进动作登记表.
+ * nothing 与后续只读查询类工具 (如 get_story_context) 均不登记; speak 未启用, 留作后续接入.
+ */
+const PERFORMANCE_TOOLS = new Set(['show_image', 'play_music']);
+
 interface ToolCall {
   id: string;
   type: 'function';
@@ -207,12 +213,12 @@ async function runDirectorRound(dyt_chat_id: string, base_request_id: string, me
         try {
           executeTool(call, base_request_id);
           beacon(`tool ${base_request_id} ${call.function.name}`);
-          // 登记动作 (阶段 3): show_image/play_music 才算"呈现动作", nothing 不登记
-          if (call.function.name !== 'nothing') {
+          // 登记动作 (阶段 3): 仅演出类工具 (show_image/play_music) 登记, nothing 与查询类工具不登记
+          if (PERFORMANCE_TOOLS.has(call.function.name)) {
             const [floorStr, ...rest] = base_request_id.split('-');
             recordAction({
               key: `${dyt_chat_id}:${base_request_id}`,
-              // 存裸 chat_id (不带 dyt- 前缀), 与作废事件里的 getCurrentChatId() 一致
+              // 存裸 chat_id (不带 dyt- 前缀), 与入队绑定/作废事件里的裸 chat_id 一致
               chat_id: dyt_chat_id.replace(/^dyt-/, ''),
               floor: Number(floorStr),
               swipe: Number(rest.join('-')) || 0,
@@ -350,16 +356,30 @@ function voidActionsFor(chatId: string, floor: number, reason: string): ActionEn
   return hit;
 }
 
-/** 取一条未告知的作废, 标记 told 并返回描述 (下一楼带给导演, 每次只带一条) */
-function nextUntoldVoid(): string | null {
-  const entry = actionLog.actions.find(a => a.status === 'void' && !a.told);
+/**
+ * 取一条属于指定聊天的未告知作废 (下一楼带给导演, 每次只带一条).
+ * 只按该聊天名下取, 不跨聊天串台; 且不在此处标 told——必须等通知成功送达导演后才销账 (见 markVoidTold).
+ */
+function peekUntoldVoid(chatId: string): { key: string; text: string } | null {
+  const entry = actionLog.actions.find(a => a.chat_id === chatId && a.status === 'void' && !a.told);
   if (!entry) {
     return null;
+  }
+  return {
+    key: entry.key,
+    text: `注意: 第 ${entry.floor} 楼已被重写, 你此前对它的 ${entry.tool} 决定已作废, 请以最新内容为准。`,
+  };
+}
+
+/** 作废通知确认送达导演后, 才把该条标为已告知; 送达失败则保持未告知, 下次继续带 */
+function markVoidTold(key: string) {
+  const entry = actionLog.actions.find(a => a.key === key);
+  if (!entry || entry.status !== 'void' || entry.told) {
+    return;
   }
   entry.told = true;
   actionLogDirty = true;
   flushActionLog();
-  return `注意: 第 ${entry.floor} 楼已被重写, 你此前对它的 ${entry.tool} 决定已作废, 请以最新内容为准。`;
 }
 
 // ---------------------------------------------------------------------------
@@ -371,31 +391,27 @@ const handled = new Set<string>();
 /** 串行队列: 桥的导演回合必须串行, 不能并发抢占 */
 let queue: Promise<void> = Promise.resolve();
 
-async function handleFloor(message_id: number) {
+async function handleFloor(message_id: number, chat_id: string) {
   try {
-    await handleFloorInner(message_id);
+    await handleFloorInner(message_id, chat_id);
   } catch (error) {
     console.error(`${TAG}处理第 ${message_id} 楼时出错:`, error);
     toastr.error(String((error as Error)?.message ?? error).slice(0, 300), `${TAG}处理出错`);
   }
 }
 
-async function handleFloorInner(message_id: number) {
-  beacon(`handle ${message_id}`);
-  const chat_id = SillyTavern.getCurrentChatId();
-  if (!chat_id) {
-    toastr.warn('拿不到聊天 ID, 跳过', TAG);
-    return;
-  }
+async function handleFloorInner(message_id: number, chat_id: string) {
+  beacon(`handle ${message_id} chat=${String(chat_id).slice(0, 10)}`);
 
   // 等正文落楼: message_received 可能在文本写入前触发 (本环境实测如此).
-  // 期间若切了聊天, 本楼作废 (新聊天的楼层有自己的事件), 避免把别的聊天内容发进旧会话.
+  // chat_id 已在入队时绑定, 此后等待/处理/作废通知全程只用这一个聊天.
+  // 等待期间仍校验聊天未被切走 (getChatMessages 只读当前聊天, 切走会串台), 切走即放弃本楼——新聊天的新楼自会触发新事件.
   let text = '';
   let swipe_id = 0;
   for (let waited = 0; waited < WAIT_TEXT_MS; waited += 2_000) {
     if (SillyTavern.getCurrentChatId() !== chat_id) {
       beacon(`bail ${message_id} chat changed`);
-      console.info(`${TAG}第 ${message_id} 楼等待期间聊天已切换, 放弃`);
+      console.info(`${TAG}第 ${message_id} 楼等待期间聊天已切换 (仍绑 ${String(chat_id).slice(0, 10)}), 放弃`);
       return;
     }
     const cur = getChatMessages(message_id, { include_swipes: true })[0];
@@ -421,19 +437,22 @@ async function handleFloorInner(message_id: number) {
 
   console.info(`${TAG}第 ${message_id} 楼 (swipe ${swipe_id}) 已生成, 交给导演审阅…`);
   toastr.info(`第 ${message_id} 楼 (swipe ${swipe_id})`, `${TAG}交给导演审阅`, { timeOut: 5000 });
-  // 阶段 3: 若有未告知的作废, 让导演知道楼被重写过
-  const untold = nextUntoldVoid();
+  // 阶段 3: 若有本聊天的未告知作废, 让导演知道楼被重写过; 通知送达成功后才销账
+  const pendingVoid = peekUntoldVoid(chat_id);
   const messages: ChatMessage[] = [
     { role: 'system', content: DIRECTOR_RULES },
     {
       role: 'user',
       content:
-        (untold ? `${untold}\n\n` : '') +
+        (pendingVoid ? `${pendingVoid.text}\n\n` : '') +
         `第 ${message_id} 楼剧情已生成 (swipe ${swipe_id})。` +
         `请阅读以下内容, 按你的判断调用工具 (nothing / show_image / play_music):\n\n${text}`,
     },
   ];
   await runDirectorRound(`dyt-${chat_id}`, `${message_id}-${swipe_id}`, messages);
+  if (pendingVoid) {
+    markVoidTold(pendingVoid.key);
+  }
 }
 
 function enqueueFloor(message_id: number, type: string) {
@@ -442,8 +461,14 @@ function enqueueFloor(message_id: number, type: string) {
     console.info(`${TAG}忽略楼层事件 (第 ${message_id} 楼, type=${type})`);
     return;
   }
+  // 入队时即绑定聊天: 事件触发当时所在的聊天, 此后该楼等待/处理/作废通知全程只用它, 不再中途改绑
+  const chat_id = SillyTavern.getCurrentChatId();
+  if (!chat_id) {
+    toastr.warn('拿不到聊天 ID, 跳过', TAG);
+    return;
+  }
   queue = queue
-    .then(() => errorCatched(handleFloor)(message_id))
+    .then(() => errorCatched(handleFloor)(message_id, chat_id))
     .catch(error => {
       console.error(`${TAG}队列异常:`, error);
       toastr.error(String(error).slice(0, 200), `${TAG}出错`);
