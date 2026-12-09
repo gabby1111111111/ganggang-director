@@ -58,6 +58,7 @@ const DIRECTOR_RULES = `你是酒馆剧情的幕后导演, 每读完毕一楼剧
 - 每楼最多换一次 (set_outfit 最多调一次)。
 - get_wardrobe 拿不到 (assets_unavailable / 空) → 调 nothing, 绝不自己编一套衣服。
 - 选衣只看衣柜数据, 不编造场景/季节/风格/描述。
+- 称呼角色尽量用角色名, 系统会自动归一化成角色 id (别名/大小写/宏都会对上); 拿不准就用 get_character_info 里的角色 id。
 
 预算约束:
 - 你每楼最多可调用 8 次工具 (含查询), 用尽后将不再提供工具, 必须直接给出最终结论, 不要继续调用工具。
@@ -630,6 +631,37 @@ function matchCharacterByName(chars: any[], name: string): any | null {
   return null;
 }
 
+/** 素材库角色表 (characters.json 的 rows), 内存缓存避免每工具重复 fetch */
+let charactersCache: any[] | null = null;
+async function getCharacters(): Promise<any[]> {
+  if (charactersCache) return charactersCache;
+  const env = await fetchJson<any>(`${ASSETS_BASE}/characters.json`);
+  charactersCache = Array.isArray(env?.rows) ? env.rows : [];
+  return charactersCache;
+}
+
+/** 把任意称呼归一化成角色 id: 先精确、再不区分大小写、再包含匹配取最长命中; 匹配不到返回 null (不猜) */
+function normalizeCharacterId(raw: string, chars: any[]): string | null {
+  const input = String(raw ?? '').trim();
+  if (!input) return null;
+  const lower = input.toLowerCase();
+  let best: { id: string; len: number } | null = null;
+  for (const c of chars) {
+    const id = String(c.id ?? '').trim();
+    const names = Array.isArray(c.names) ? c.names : String(c.names ?? '').split(/[,、]/);
+    const candidates = [...new Set([id, ...names.map((x: any) => String(x).trim())])].filter(s => s && !/\{\{.*\}\}/.test(s));
+    for (const cand of candidates) {
+      const cl = cand.toLowerCase();
+      if (input === cand) return id;
+      if (lower === cl) return id;
+      if (input.includes(cand) || cand.includes(input)) {
+        if (!best || cand.length > best.len) best = { id, len: cand.length };
+      }
+    }
+  }
+  return best ? best.id : null;
+}
+
 /** 「外观来源」设置: 变量路径 / 世界书条目名, 默认都为空 */
 const OutfitSourceSetting = z.object({
   variable_path: z.string().default(''),
@@ -693,22 +725,31 @@ async function queryOutfit(boundChatId: string) {
     const chat = chatVars?.[String(boundChatId)];
     if (chat && typeof chat === 'object') {
       const cur = getCurrentCharacterName();
-      let hit = cur ? chat[cur] : undefined;
-      let hitCharacter = cur;
+      const chars = await getCharacters();
+      const curId = normalizeCharacterId(cur ?? '', chars);
+      let hit = curId ? chat[curId] : undefined;
+      let hitKey = curId;
+      // 旧键兼容: 归一化 id 没查到, 退回原始字符串键 (不迁移旧数据)
+      if (!hit && cur) {
+        hit = chat[cur];
+        hitKey = cur;
+      }
       if (!hit) {
         const keys = Object.keys(chat);
         if (keys.length === 1) {
           hit = chat[keys[0]];
-          hitCharacter = keys[0];
+          hitKey = keys[0];
         }
       }
       if (hit && typeof hit === 'object' && hit.outfit_id) {
         const floor = Number(hit.floor ?? 0);
         const stale = floor < getLastMessageId();
+        const displayName = hit.character_name ?? hitKey ?? cur ?? '';
         return {
           ok: true,
           source: 'set_outfit',
-          character: hitCharacter,
+          character: hitKey,
+          character_name: displayName,
           outfit_id: hit.outfit_id,
           name: hit.name ?? '',
           floor,
@@ -771,6 +812,9 @@ async function queryWardrobe(args: { character?: string; scene?: string; season?
     return { ok: false, error: { code: 'assets_unavailable', message: '衣柜素材库不可用' } };
   }
   const limit = typeof args.limit === 'number' && Number.isInteger(args.limit) && args.limit > 0 ? args.limit : 5;
+  const chars = await getCharacters();
+  const charId = args.character ? normalizeCharacterId(args.character, chars) : undefined;
+  const charTarget = charId ?? (args.character ? String(args.character).trim() : '');
   const containsAny = (field: any, filter: string | undefined): boolean => {
     if (!filter) return true;
     const f = String(filter).trim();
@@ -784,8 +828,8 @@ async function queryWardrobe(args: { character?: string; scene?: string; season?
   const charSource = (item: any): '专属' | '通用' | null => {
     const c = String(item.character ?? '').trim();
     if (!c) return '通用';
-    if (args.character) {
-      const hit = c.split(/[,、]/).some(x => x.trim().toLowerCase() === String(args.character).trim().toLowerCase());
+    if (charTarget) {
+      const hit = c.split(/[,、]/).some(x => x.trim().toLowerCase() === charTarget.toLowerCase());
       return hit ? '专属' : null;
     }
     return '专属';
@@ -816,7 +860,7 @@ async function queryWardrobe(args: { character?: string; scene?: string; season?
     image: imageUrl(imageBase, item.image),
     source,
   }));
-  return { ok: true, source: 'assets', total: raw.length, matched: matched.length, limit, items };
+  return { ok: true, source: 'assets', total: raw.length, matched: matched.length, limit, items, ...(args.character ? { character_resolved: !!charId, character_id: charId ?? null } : {}) };
 }
 
 /** set_outfit: 把「当前造型」按聊天写入聊天变量 (只改自己那片, 不整表覆盖) */
@@ -826,6 +870,18 @@ async function setOutfit(args: { character: string; outfit_id: string; reason?: 
   }
   if (!args.character || !args.outfit_id) {
     return { ok: false, error: { code: 'bad_input', message: 'set_outfit 需要 character 与 outfit_id' } };
+  }
+  const chars = await getCharacters();
+  const charId = normalizeCharacterId(args.character, chars);
+  const key = charId ?? String(args.character).trim();
+  const unresolved = !charId;
+  let displayName = String(args.character).trim();
+  if (charId) {
+    const c = chars.find(x => x.id === charId);
+    if (c) {
+      const names = Array.isArray(c.names) ? c.names : String(c.names ?? '').split(/[,、]/);
+      displayName = names.find((x: any) => { const s = String(x).trim(); return s && !/\{\{.*\}\}/.test(s); }) ?? charId;
+    }
   }
   let name = args.outfit_id;
   const env = await fetchJson<any>(`${ASSETS_BASE}/wardrobe.json`);
@@ -837,15 +893,28 @@ async function setOutfit(args: { character: string; outfit_id: string; reason?: 
   const chatKey = String(boundChatId);
   const vars = getVariables({ type: 'chat' });
   const chat = { ...(vars?.[chatKey] ?? {}) };
-  chat[args.character] = {
+  chat[key] = {
     outfit_id: args.outfit_id,
     name,
     floor,
     reason: args.reason ?? '',
     updated_at: Date.now(),
+    character_name: displayName,
   };
   insertOrAssignVariables({ [chatKey]: chat }, { type: 'chat' });
-  return { ok: true, source: 'chat_var', chat_id: chatKey, character: args.character, outfit_id: args.outfit_id, name, floor };
+  return {
+    ok: true,
+    source: 'chat_var',
+    chat_id: chatKey,
+    character: key,
+    character_name: displayName,
+    resolved: !unresolved,
+    unresolved,
+    outfit_id: args.outfit_id,
+    name,
+    floor,
+    ...(unresolved ? { note: `称呼「${args.character}」未匹配到角色库 id, 已按原文记录 (unresolved)` } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
