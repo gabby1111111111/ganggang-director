@@ -27,6 +27,9 @@ const INTERESTING_TYPES = ['normal', 'first_message', 'swipe', 'regenerate'];
 /** 等正文落楼的最长时间 (message_received 在本环境早于文本落楼触发) */
 const WAIT_TEXT_MS = 60_000;
 
+/** 临时调试足迹开关: 验完可一键删除 (删本常量 + 下方 debugTrace/recordDebug*/summarizeQuery/emitDebugTrace 及 runDirectorRound/executeToolCall 里的调用点) */
+const DEBUG_BEACON = true;
+
 /** 导演人设与判断规则, 随每楼请求注入 (the host 侧 Agent preset 之上) */
 const DIRECTOR_RULES = `你是酒馆剧情的幕后导演, 每读完毕一楼剧情, 决定现实中要不要呈现画面或音乐。
 
@@ -231,6 +234,7 @@ async function postChatWithRetry(messages: ChatMessage[], host_session: DshSessi
  */
 async function runDirectorRound(dyt_chat_id: string, base_request_id: string, messages: ChatMessage[]) {
   let session_id: string | undefined;
+  resetDebugTrace();
   for (let round = 0; round < MAX_ROUNDS; round++) {
     const isLastRound = round === MAX_ROUNDS - 1;
     if (isLastRound) {
@@ -281,6 +285,7 @@ async function runDirectorRound(dyt_chat_id: string, base_request_id: string, me
 
     console.info(`${TAG}导演: ${choice.content ?? '(空回复)'}`);
     beacon(`done ${base_request_id} ${(choice.content ?? '').slice(0, 80).replace(/\s+/g, ' ')}`);
+    emitDebugTrace(base_request_id);
     return;
   }
   // 正常情况下最后一轮不给工具, 不会走到这里; 兜底提示
@@ -306,21 +311,32 @@ async function executeToolCall(call: ToolCall, base_request_id: string): Promise
   const name = call.function.name;
   try {
     if (name === 'get_story_context') {
-      return JSON.stringify(await queryStoryContext(parseToolArgs(call.function.arguments)));
+      const result = await queryStoryContext(parseToolArgs(call.function.arguments));
+      recordDebugQuery(summarizeQuery(name, result));
+      return JSON.stringify(result);
     }
     if (name === 'get_character_info') {
-      return JSON.stringify(await queryCharacterInfo());
+      const result = await queryCharacterInfo();
+      recordDebugQuery(summarizeQuery(name, result));
+      return JSON.stringify(result);
     }
     if (name === 'get_outfit') {
-      return JSON.stringify(await queryOutfit());
+      const result = await queryOutfit();
+      recordDebugQuery(summarizeQuery(name, result));
+      return JSON.stringify(result);
     }
     if (name === 'nothing' || PERFORMANCE_TOOLS.has(name)) {
       executeTool(call, base_request_id); // 阶段 1 假执行: 日志 + toast
+      recordDebugDecision(name);
       return JSON.stringify({ ok: true, action: name });
     }
-    return JSON.stringify({ ok: false, error: { code: 'unknown_tool', message: `未知工具: ${name}` } });
+    const result = { ok: false, error: { code: 'unknown_tool', message: `未知工具: ${name}` } };
+    recordDebugQuery(summarizeQuery(name, result));
+    return JSON.stringify(result);
   } catch (error) {
-    return JSON.stringify({ ok: false, error: { code: 'exception', message: String((error as Error)?.message ?? error).slice(0, 500) } });
+    const result = { ok: false, error: { code: 'exception', message: String((error as Error)?.message ?? error).slice(0, 500) } };
+    recordDebugQuery(`${name} 查询异常`);
+    return JSON.stringify(result);
   }
 }
 
@@ -559,6 +575,69 @@ function beacon(event: string) {
   } catch {
     /* 跨源不可达时静默 */
   }
+}
+
+// ---------------------------------------------------------------------------
+// 临时调试足迹 (DEBUG_BEACON 开关, 验完整段删除): 每楼一行, 只报数量/楼号/来源/决定
+// ---------------------------------------------------------------------------
+
+interface DebugTrace {
+  queries: string[];
+  decisions: string[];
+}
+let debugTrace: DebugTrace | null = null;
+
+function resetDebugTrace() {
+  debugTrace = DEBUG_BEACON ? { queries: [], decisions: [] } : null;
+}
+
+function recordDebugQuery(summary: string) {
+  if (!debugTrace) return;
+  debugTrace.queries.push(summary);
+}
+
+function recordDebugDecision(tool: string) {
+  if (!debugTrace) return;
+  const label = ({ nothing: '不演', show_image: '出图', play_music: '换歌' } as Record<string, string>)[tool] ?? tool;
+  if (!debugTrace.decisions.includes(label)) debugTrace.decisions.push(label);
+}
+
+/** 把查询结果压缩成"数量/楼号/来源"摘要, 绝不带正文/人设原文/隐私值 */
+function summarizeQuery(tool: string, result: any): string {
+  if (!result || result.ok === false) return tool === 'get_outfit' ? '外观未读到' : '查询失败';
+  if (tool === 'get_story_context') {
+    if (result.source === 'baibaobook') {
+      const missing = result.coverage?.complete === false ? '·缺摘要' : '';
+      return `前情${result.floor ?? ''}楼·柏宝书${missing}`;
+    }
+    const from = result.floors?.[0];
+    const to = result.floors?.[1];
+    const missing = result.missingFloors?.length ? `·缺第${result.missingFloors.join(',')}楼` : '';
+    return `前情${from}-${to}楼·聊天记录${missing}`;
+  }
+  if (tool === 'get_character_info') {
+    const name = result.character?.name ? `[${result.character.name}]` : '未读到';
+    const persona = result.persona ? '+人设' : '';
+    return `角色卡${name}${persona}`;
+  }
+  if (tool === 'get_outfit') {
+    if (result.source === 'var') return `外观·变量${result.path}`;
+    if (result.source === 'worldbook') return `外观·世界书${result.entry}`;
+    return '外观·未配置';
+  }
+  return tool;
+}
+
+function emitDebugTrace(base_request_id: string) {
+  if (!debugTrace) return;
+  const floor = base_request_id.split('-', 1)[0];
+  const queries = debugTrace.queries.length ? debugTrace.queries.join(' | ') : '未查资料';
+  const decision = debugTrace.decisions.length ? debugTrace.decisions.join('+') : '未给呈现决定';
+  const line = `第 ${floor} 楼: ${queries}; 决定: ${decision}`;
+  console.info(`${TAG}[足迹] ${line}`);
+  beacon(`trace ${line}`);
+  toastr.info(line, `${TAG}足迹`, { timeOut: 10000 });
+  debugTrace = null;
 }
 
 // ---------------------------------------------------------------------------
