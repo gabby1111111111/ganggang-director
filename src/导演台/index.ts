@@ -27,7 +27,7 @@ const INTERESTING_TYPES = ['normal', 'first_message', 'swipe', 'regenerate'];
 /** 等正文落楼的最长时间 (message_received 在本环境早于文本落楼触发) */
 const WAIT_TEXT_MS = 60_000;
 
-/** 临时调试足迹开关: 验完可一键删除 (删本常量 + 下方 debugTrace/recordDebug*/summarizeQuery/emitDebugTrace 及 runDirectorRound/executeToolCall 里的调用点) */
+/** 临时调试足迹开关: 验完可一键删除 (删本常量 + 下方 debugTrace、recordDebug*、summarizeQuery、emitDebugTrace 及 runDirectorRound/executeToolCall 里的调用点) */
 const DEBUG_BEACON = true;
 
 /** 导演人设与判断规则, 随每楼请求注入 (the host 侧 Agent preset 之上) */
@@ -196,8 +196,19 @@ async function postChat(messages: ChatMessage[], host_session: DshSession, tools
     });
     const text = await resp.text();
     if (!resp.ok) {
-      const error = new Error(`桥返回 HTTP ${resp.status}: ${text.slice(0, 500)}`);
-      (error as Error & { status?: number }).status = resp.status;
+      // 桥接错误体为 {error:{message, code, type}}; 4xx 属协议/参数错误, 不重试, 把 code+message 报给界面与足迹
+      let code = `http_${resp.status}`;
+      let message = text.slice(0, 500);
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed?.error) {
+          code = parsed.error.code ?? parsed.error.type ?? code;
+          message = parsed.error.message ?? message;
+        }
+      } catch { /* 非 JSON 错误体, 用原始 text */ }
+      const error = new Error(`桥返回 ${resp.status} ${code}: ${message}`);
+      (error as Error & { status?: number; code?: string }).status = resp.status;
+      (error as Error & { code?: string }).code = code;
       throw error;
     }
     return JSON.parse(text) as BridgeResponse;
@@ -235,62 +246,69 @@ async function postChatWithRetry(messages: ChatMessage[], host_session: DshSessi
 async function runDirectorRound(dyt_chat_id: string, base_request_id: string, messages: ChatMessage[]) {
   let session_id: string | undefined;
   resetDebugTrace();
-  for (let round = 0; round < MAX_ROUNDS; round++) {
-    const isLastRound = round === MAX_ROUNDS - 1;
-    if (isLastRound) {
-      messages.push({ role: 'system', content: '轮数已用尽, 这是最后一轮。请不要再调用任何工具, 直接给出你本楼的最终结论。' });
-    }
-    const host_session: DshSession = {
-      protocol_version: 1,
-      client_id: CLIENT_ID,
-      chat_id: dyt_chat_id,
-      task_id: TASK_ID,
-      request_id: round === 0 ? base_request_id : `${base_request_id}-r${round}`,
-      action: 'generate',
-      fixed_message_count: 0,
-      fixed_message_types: [],
-      ...(session_id ? { session_id } : {}),
-    };
-    const resp = await postChatWithRetry(messages, host_session, isLastRound ? undefined : TOOLS);
-    session_id = resp.host_session?.session_id ?? session_id;
-
-    const choice = resp.choices?.[0]?.message;
-    if (!choice) {
-      throw new Error('桥返回缺少 choices[0].message');
-    }
-
-    if (choice.tool_calls?.length) {
-      messages.push(choice);
-      for (const call of choice.tool_calls) {
-        beacon(`tool ${base_request_id} ${call.function.name}`);
-        // 先真实执行 (查询类 await 取资料 / 演出类假执行), 再把结果回填; 任何情况都不写死 {ok:true}
-        const content = await executeToolCall(call, base_request_id);
-        messages.push({ role: 'tool', tool_call_id: call.id, content });
-        // 仅演出类工具登记动作 (查询类/ nothing 不登记)
-        if (PERFORMANCE_TOOLS.has(call.function.name)) {
-          const [floorStr, ...rest] = base_request_id.split('-');
-          recordAction({
-            key: `${dyt_chat_id}:${base_request_id}`,
-            // 存裸 chat_id (不带 dyt- 前缀), 与入队绑定/作废事件里的裸 chat_id 一致
-            chat_id: dyt_chat_id.replace(/^dyt-/, ''),
-            floor: Number(floorStr),
-            swipe: Number(rest.join('-')) || 0,
-            tool: call.function.name,
-            args: call.function.arguments,
-          });
-        }
+  try {
+    for (let round = 0; round < MAX_ROUNDS; round++) {
+      const isLastRound = round === MAX_ROUNDS - 1;
+      if (isLastRound) {
+        messages.push({ role: 'system', content: '轮数已用尽, 这是最后一轮。请不要再调用任何工具, 直接给出你本楼的最终结论。' });
       }
-      continue;
-    }
+      const host_session: DshSession = {
+        protocol_version: 1,
+        client_id: CLIENT_ID,
+        chat_id: dyt_chat_id,
+        task_id: TASK_ID,
+        request_id: round === 0 ? base_request_id : `${base_request_id}-r${round}`,
+        action: 'generate',
+        fixed_message_count: 0,
+        fixed_message_types: [],
+        ...(session_id ? { session_id } : {}),
+      };
+      const resp = await postChatWithRetry(messages, host_session, isLastRound ? undefined : TOOLS);
+      session_id = resp.host_session?.session_id ?? session_id;
 
-    console.info(`${TAG}导演: ${choice.content ?? '(空回复)'}`);
-    beacon(`done ${base_request_id} ${(choice.content ?? '').slice(0, 80).replace(/\s+/g, ' ')}`);
+      const choice = resp.choices?.[0]?.message;
+      if (!choice) {
+        throw new Error('桥返回缺少 choices[0].message');
+      }
+
+      if (choice.tool_calls?.length) {
+        messages.push(choice);
+        for (const call of choice.tool_calls) {
+          beacon(`tool ${base_request_id} ${call.function.name}`);
+          // 先真实执行 (查询类 await 取资料 / 演出类假执行), 再把结果回填; 任何情况都不写死 {ok:true}
+          const content = await executeToolCall(call, base_request_id);
+          messages.push({ role: 'tool', tool_call_id: call.id, content });
+          // 仅演出类工具登记动作 (查询类/ nothing 不登记)
+          if (PERFORMANCE_TOOLS.has(call.function.name)) {
+            const [floorStr, ...rest] = base_request_id.split('-');
+            recordAction({
+              key: `${dyt_chat_id}:${base_request_id}`,
+              // 存裸 chat_id (不带 dyt- 前缀), 与入队绑定/作废事件里的裸 chat_id 一致
+              chat_id: dyt_chat_id.replace(/^dyt-/, ''),
+              floor: Number(floorStr),
+              swipe: Number(rest.join('-')) || 0,
+              tool: call.function.name,
+              args: call.function.arguments,
+            });
+          }
+        }
+        continue;
+      }
+
+      console.info(`${TAG}导演: ${choice.content ?? '(空回复)'}`);
+      beacon(`done ${base_request_id} ${(choice.content ?? '').slice(0, 80).replace(/\s+/g, ' ')}`);
+      return;
+    }
+    // 正常情况下最后一轮不给工具, 不会走到这里; 兜底提示
+    recordDebugFailure({ code: 'max_rounds', message: `导演回合超过 ${MAX_ROUNDS} 轮` });
+    console.warn(`${TAG}导演回合超过 ${MAX_ROUNDS} 轮, 放弃等待`);
+    toastr.warn(`导演回合超过 ${MAX_ROUNDS} 轮, 放弃等待`, TAG);
+  } catch (error) {
+    recordDebugFailure(error);
+    throw error;
+  } finally {
     emitDebugTrace(base_request_id);
-    return;
   }
-  // 正常情况下最后一轮不给工具, 不会走到这里; 兜底提示
-  console.warn(`${TAG}导演回合超过 ${MAX_ROUNDS} 轮, 放弃等待`);
-  toastr.warn(`导演回合超过 ${MAX_ROUNDS} 轮, 放弃等待`, TAG);
 }
 
 /** 阶段 1 假执行: 只打印与提示; show_image/play_music 弹 toast, nothing 保持安静 */
@@ -584,6 +602,7 @@ function beacon(event: string) {
 interface DebugTrace {
   queries: string[];
   decisions: string[];
+  failure?: string;
 }
 let debugTrace: DebugTrace | null = null;
 
@@ -600,6 +619,13 @@ function recordDebugDecision(tool: string) {
   if (!debugTrace) return;
   const label = ({ nothing: '不演', show_image: '出图', play_music: '换歌' } as Record<string, string>)[tool] ?? tool;
   if (!debugTrace.decisions.includes(label)) debugTrace.decisions.push(label);
+}
+
+function recordDebugFailure(error: any) {
+  if (!debugTrace) return;
+  const code = error?.code ?? error?.status ?? 'error';
+  const msg = String(error?.message ?? error).slice(0, 200);
+  debugTrace.failure = `${code}: ${msg}`;
 }
 
 /** 把查询结果压缩成"数量/楼号/来源"摘要, 绝不带正文/人设原文/隐私值 */
@@ -633,7 +659,8 @@ function emitDebugTrace(base_request_id: string) {
   const floor = base_request_id.split('-', 1)[0];
   const queries = debugTrace.queries.length ? debugTrace.queries.join(' | ') : '未查资料';
   const decision = debugTrace.decisions.length ? debugTrace.decisions.join('+') : '未给呈现决定';
-  const line = `第 ${floor} 楼: ${queries}; 决定: ${decision}`;
+  const failure = debugTrace.failure ? `; 失败: ${debugTrace.failure}` : '';
+  const line = `第 ${floor} 楼: ${queries}; 决定: ${decision}${failure}`;
   console.info(`${TAG}[足迹] ${line}`);
   beacon(`trace ${line}`);
   toastr.info(line, `${TAG}足迹`, { timeOut: 10000 });
