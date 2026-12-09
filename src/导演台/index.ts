@@ -46,6 +46,9 @@ const DIRECTOR_RULES = `你是酒馆剧情的幕后导演, 每读完毕一楼剧
 - 查不到 (source 为 none / 返回空) 就明确说"信息不足, 本楼不演", 调 nothing; 绝不自己编造人物、前情或服装。
 - 查资料不计入"呈现动作", 查完按结果再决定 nothing / show_image / play_music。
 
+预算约束:
+- 你每楼最多可调用 8 次工具 (含查询), 用尽后将不再提供工具, 必须直接给出最终结论, 不要继续调用工具。
+
 输出约束:
 - 决定说明放在工具参数里, 最终回复一句话即可, 不要复述剧情。`;
 
@@ -247,13 +250,11 @@ async function postChatWithRetry(messages: ChatMessage[], host_session: DshSessi
  */
 async function runDirectorRound(dyt_chat_id: string, base_request_id: string, messages: ChatMessage[]) {
   let session_id: string | undefined;
+  const boundChatId = dyt_chat_id.replace(/^dyt-/, '');
   resetDebugTrace();
   try {
     for (let round = 0; round < MAX_ROUNDS; round++) {
       const isLastRound = round === MAX_ROUNDS - 1;
-      if (isLastRound) {
-        messages.push({ role: 'system', content: '轮数已用尽, 这是最后一轮。请不要再调用任何工具, 直接给出你本楼的最终结论。' });
-      }
       const host_session: DshSession = {
         protocol_version: 1,
         client_id: CLIENT_ID,
@@ -278,7 +279,7 @@ async function runDirectorRound(dyt_chat_id: string, base_request_id: string, me
         for (const call of choice.tool_calls) {
           beacon(`tool ${base_request_id} ${call.function.name}`);
           // 先真实执行 (查询类 await 取资料 / 演出类假执行), 再把结果回填; 任何情况都不写死 {ok:true}
-          const content = await executeToolCall(call, base_request_id);
+          const content = await executeToolCall(call, base_request_id, boundChatId);
           messages.push({ role: 'tool', tool_call_id: call.id, content });
           // 仅演出类工具登记动作 (查询类/ nothing 不登记)
           if (PERFORMANCE_TOOLS.has(call.function.name)) {
@@ -327,21 +328,21 @@ function executeTool(call: ToolCall, base_request_id: string) {
 }
 
 /** 执行一次工具调用并返回 role:'tool' 的回填内容 (查询类返回真实资料, 演出类返回执行结果) */
-async function executeToolCall(call: ToolCall, base_request_id: string): Promise<string> {
+async function executeToolCall(call: ToolCall, base_request_id: string, boundChatId: string): Promise<string> {
   const name = call.function.name;
   try {
     if (name === 'get_story_context') {
-      const result = await queryStoryContext(parseToolArgs(call.function.arguments));
+      const result = await queryStoryContext(parseToolArgs(call.function.arguments), boundChatId);
       recordDebugQuery(summarizeQuery(name, result));
       return JSON.stringify(result);
     }
     if (name === 'get_character_info') {
-      const result = await queryCharacterInfo();
+      const result = await queryCharacterInfo(boundChatId);
       recordDebugQuery(summarizeQuery(name, result));
       return JSON.stringify(result);
     }
     if (name === 'get_outfit') {
-      const result = await queryOutfit();
+      const result = await queryOutfit(boundChatId);
       recordDebugQuery(summarizeQuery(name, result));
       return JSON.stringify(result);
     }
@@ -430,8 +431,20 @@ function recentFloorsFallback(count = 6) {
   return { source: 'chat_messages', floors: [from, lastId], missingFloors, text };
 }
 
+/** 校验当前聊天仍是入队绑定的聊天 (防止 A 在途切 B 后拿 B 的资料回填 A 的会话) */
+function chatBoundOk(boundChatId: string): boolean {
+  try {
+    return SillyTavern.getCurrentChatId() === boundChatId;
+  } catch {
+    return false;
+  }
+}
+
 /** get_story_context: 优先柏宝书 getContextAtFloor, 无则降级最近几楼 */
-async function queryStoryContext(args: { floor?: number }) {
+async function queryStoryContext(args: { floor?: number }, boundChatId: string) {
+  if (!chatBoundOk(boundChatId)) {
+    return { ok: false, error: { code: 'chat_mismatch', message: `当前聊天已切换 (绑定 ${boundChatId.slice(0, 10)}), 拒绝读取新聊天资料` } };
+  }
   const bbb = await getBaiBaiBook();
   if (bbb) {
     try {
@@ -457,7 +470,10 @@ async function queryStoryContext(args: { floor?: number }) {
 }
 
 /** get_character_info: 当前角色卡 + 用户人设 */
-async function queryCharacterInfo() {
+async function queryCharacterInfo(boundChatId: string) {
+  if (!chatBoundOk(boundChatId)) {
+    return { ok: false, error: { code: 'chat_mismatch', message: `当前聊天已切换 (绑定 ${boundChatId.slice(0, 10)}), 拒绝读取新聊天资料` } };
+  }
   const out: any = { ok: true, source: 'character_card', character: null, persona: null };
   try {
     const char = getCharData('current') as any;
@@ -540,7 +556,10 @@ async function findWorldbookEntryByName(entryName: string): Promise<{ worldbook:
 }
 
 /** get_outfit: 从变量路径或世界书条目读外观, 空/读不到返回 source:'none' (绝不编) */
-async function queryOutfit() {
+async function queryOutfit(boundChatId: string) {
+  if (!chatBoundOk(boundChatId)) {
+    return { ok: false, error: { code: 'chat_mismatch', message: `当前聊天已切换 (绑定 ${boundChatId.slice(0, 10)}), 拒绝读取新聊天资料` } };
+  }
   const setting = readOutfitSourceSetting();
 
   if (setting.variable_path) {
@@ -711,7 +730,7 @@ function flushActionLog() {
   }
   actionLogDirty = false;
   try {
-    replaceVariables({ [ACTION_LOG_KEY]: actionLog }, { type: 'script', script_id: getScriptId() });
+    insertOrAssignVariables({ [ACTION_LOG_KEY]: actionLog }, { type: 'script', script_id: getScriptId() });
   } catch (error) {
     console.error(`${TAG}动作登记表写盘失败:`, error);
     actionLogDirty = true;
