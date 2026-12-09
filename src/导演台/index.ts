@@ -30,6 +30,11 @@ const WAIT_TEXT_MS = 60_000;
 /** 临时调试足迹开关: 验完可一键删除 (删本常量 + 下方 debugTrace、recordDebug*、summarizeQuery、emitDebugTrace 及 runDirectorRound/executeToolCall 里的调用点) */
 const DEBUG_BEACON = true;
 
+/** 生图素材库 (角色四视图 + 衣柜) 的静态资源根; 与脚本同端口 5500, 酒馆里直接可 fetch */
+const ASSETS_BASE = 'http://localhost:5500/assets';
+/** 素材库请求超时: 拿不到就降级/报错, 不拖全局队列 */
+const ASSETS_TIMEOUT_MS = 1500;
+
 /** 导演人设与判断规则, 随每楼请求注入 (the host 侧 Agent preset 之上) */
 const DIRECTOR_RULES = `你是酒馆剧情的幕后导演, 每读完毕一楼剧情, 决定现实中要不要呈现画面或音乐。
 
@@ -45,6 +50,14 @@ const DIRECTOR_RULES = `你是酒馆剧情的幕后导演, 每读完毕一楼剧
 - 出图要锁定"当前穿着/外观"时, 先调 get_outfit。
 - 查不到 (source 为 none / 返回空) 就明确说"信息不足, 本楼不演", 调 nothing; 绝不自己编造人物、前情或服装。
 - 查资料不计入"呈现动作", 查完按结果再决定 nothing / show_image / play_music。
+
+换装 (get_wardrobe / set_outfit):
+- 剧情明确写「换衣服/换了身衣服」→ 按剧情描述调 get_wardrobe, 命中后 set_outfit 记下这一套。
+- 剧情没提换装 → 先 get_outfit 看当前造型, 有就保持上一次那套, 不要重挑。
+- 只有地点/时间/场合发生明显变化 (如外出→家居、白天→睡前、通勤→派对) 才重新 get_wardrobe 挑一套。
+- 每楼最多换一次 (set_outfit 最多调一次)。
+- get_wardrobe 拿不到 (assets_unavailable / 空) → 调 nothing, 绝不自己编一套衣服。
+- 选衣只看衣柜数据, 不编造场景/季节/风格/描述。
 
 预算约束:
 - 你每楼最多可调用 8 次工具 (含查询), 用尽后将不再提供工具, 必须直接给出最终结论, 不要继续调用工具。
@@ -131,10 +144,46 @@ const TOOLS = [
     type: 'function',
     function: {
       name: 'get_outfit',
-      description: '查询当前外观/穿着 (来自用户配置的变量或世界书; 查不到时 source 为 none)',
+      description: '查询当前外观/穿着 (优先上次 set_outfit 记录, 再退回「外观来源」设置; 查不到 source 为 none)',
       parameters: {
         type: 'object',
         properties: {},
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_wardrobe',
+      description: '从衣柜素材库按角色/场景/季节/风格/关键词检索服装候选',
+      parameters: {
+        type: 'object',
+        properties: {
+          character: { type: 'string', description: '可选: 角色 id 或名称; 命中该角色专属与「通用」两类并标注来源' },
+          scene: { type: 'string', description: '可选: 场景 (约会/外出/通勤/校园/家居/睡前/运动/泳池/派对)' },
+          season: { type: 'string', description: '可选: 季节 (春/夏/秋/冬/四季)' },
+          style: { type: 'string', description: '可选: 风格 (甜美/优雅/学院/通勤/简约/休闲/温柔/清爽/复古/街头/纯欲/轻熟/甜酷/可爱/动漫/亚系/度假/辣妹/运动/清冷/嘻哈)' },
+          keyword: { type: 'string', description: '可选: 关键词/描述包含匹配' },
+          limit: { type: 'number', description: '可选: 返回条数, 默认 5' },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'set_outfit',
+      description: '记录某角色当前穿的是哪一套 (按聊天写入, 用于保持换装连续性)',
+      parameters: {
+        type: 'object',
+        properties: {
+          character: { type: 'string', description: '角色 id 或名称' },
+          outfit_id: { type: 'string', description: '衣柜条目 id (来自 get_wardrobe)' },
+          reason: { type: 'string', description: '可选: 为什么换这套 (一句话)' },
+        },
+        required: ['character', 'outfit_id'],
         additionalProperties: false,
       },
     },
@@ -346,6 +395,17 @@ async function executeToolCall(call: ToolCall, base_request_id: string, boundCha
       recordDebugQuery(summarizeQuery(name, result));
       return JSON.stringify(result);
     }
+    if (name === 'get_wardrobe') {
+      const result = await queryWardrobe(parseToolArgs(call.function.arguments), boundChatId);
+      recordDebugQuery(summarizeQuery(name, result));
+      return JSON.stringify(result);
+    }
+    if (name === 'set_outfit') {
+      const floor = Number(base_request_id.split('-', 1)[0]);
+      const result = await setOutfit(parseToolArgs(call.function.arguments), boundChatId, floor);
+      recordDebugQuery(summarizeQuery(name, result));
+      return JSON.stringify(result);
+    }
     if (name === 'nothing' || PERFORMANCE_TOOLS.has(name)) {
       executeTool(call, base_request_id); // 阶段 1 假执行: 日志 + toast
       recordDebugDecision(name);
@@ -372,6 +432,34 @@ function parseToolArgs(raw: string): Record<string, any> {
   } catch {
     return {};
   }
+}
+
+/** 带 1.5s 超时抓 JSON; 失败/超时/非 2xx 返回 null (调用方降级) */
+async function fetchJson<T>(url: string): Promise<T | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ASSETS_TIMEOUT_MS);
+  try {
+    const resp = await fetch(url, { signal: controller.signal });
+    if (!resp.ok) return null;
+    return (await resp.json()) as T;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 截断到 n 个字 (中文按字符计), 避免把整段描述塞进足迹/回填 */
+function truncateText(text: any, max = 80): string {
+  return String(text ?? '').slice(0, max);
+}
+
+/** 用 JSON 里的 image_base 拼完整图片 URL (文件名做 encodeURI, 已是 http 则原样) */
+function imageUrl(imageBase: string, image: string): string {
+  if (!image) return '';
+  if (/^https?:\/\//i.test(image)) return image;
+  const base = imageBase || `${ASSETS_BASE}/`;
+  return `${base}${encodeURI(String(image).replace(/^\//, ''))}`;
 }
 
 /** 取父窗口的柏宝书接口; 未就绪时等 st-baibai-book:ready, 超时返回 null */
@@ -469,10 +557,32 @@ async function queryStoryContext(args: { floor?: number }, boundChatId: string) 
   return { ok: true, ...fb, note: '柏宝书不可用, 已降级到最近楼层聊天记录' };
 }
 
-/** get_character_info: 当前角色卡 + 用户人设 */
+/** get_character_info: 优先素材库 characters.json (固定特征/景别/四视图), 取不到退回角色卡 */
 async function queryCharacterInfo(boundChatId: string) {
   if (!chatBoundOk(boundChatId)) {
     return { ok: false, error: { code: 'chat_mismatch', message: `当前聊天已切换 (绑定 ${boundChatId.slice(0, 10)}), 拒绝读取新聊天资料` } };
+  }
+  const currentName = getCurrentCharacterName();
+  const charsEnvelope = await fetchJson<any>(`${ASSETS_BASE}/characters.json`);
+  const chars = charsEnvelope?.rows;
+  const imageBase = charsEnvelope?.image_base ?? `${ASSETS_BASE}/img/characters/`;
+  if (Array.isArray(chars) && currentName) {
+    const hit = matchCharacterByName(chars, currentName);
+    if (hit) {
+      return {
+        ok: true,
+        source: 'assets',
+        character: {
+          id: hit.id ?? null,
+          name: currentName,
+          image_type: hit.type ?? hit.image_type ?? null,
+          fixed_features: hit.features ?? null,
+          framing: hit.shot ?? hit.framing ?? null,
+          four_view_url: imageUrl(imageBase, hit.image ?? ''),
+        },
+        persona: null,
+      };
+    }
   }
   const out: any = { ok: true, source: 'character_card', character: null, persona: null };
   try {
@@ -501,6 +611,23 @@ async function queryCharacterInfo(boundChatId: string) {
     return { ok: false, error: { code: 'no_data', message: '读不到角色卡与用户人设' } };
   }
   return out;
+}
+
+/** 角色库按名称/别名匹配 (名称列是数组; 跳过 {{...}} 酒馆宏占位) */
+function matchCharacterByName(chars: any[], name: string): any | null {
+  if (!name) return null;
+  const n = String(name).trim().toLowerCase();
+  for (const c of chars) {
+    const names = Array.isArray(c.names) ? c.names : String(c.names ?? c.name ?? '').split(/[,、]/);
+    const hit = names.some((x: any) => {
+      const s = String(x).trim();
+      if (!s || /\{\{.*\}\}/.test(s)) return false; // 跳过 {{user}}/{{PERSON_xxx}} 宏占位
+      return s.toLowerCase() === n;
+    });
+    if (hit) return c;
+    if (String(c.id ?? '').toLowerCase() === n) return c;
+  }
+  return null;
 }
 
 /** 「外观来源」设置: 变量路径 / 世界书条目名, 默认都为空 */
@@ -555,11 +682,47 @@ async function findWorldbookEntryByName(entryName: string): Promise<{ worldbook:
   return null;
 }
 
-/** get_outfit: 从变量路径或世界书条目读外观, 空/读不到返回 source:'none' (绝不编) */
+/** get_outfit: 优先上次 set_outfit 记录, 再退回「外观来源」设置, 最后 source:'none' (绝不编) */
 async function queryOutfit(boundChatId: string) {
   if (!chatBoundOk(boundChatId)) {
     return { ok: false, error: { code: 'chat_mismatch', message: `当前聊天已切换 (绑定 ${boundChatId.slice(0, 10)}), 拒绝读取新聊天资料` } };
   }
+  // ① 优先 set_outfit 聊天变量记录 (附楼层与是否过时提示)
+  try {
+    const chatVars = getVariables({ type: 'chat' });
+    const chat = chatVars?.[String(boundChatId)];
+    if (chat && typeof chat === 'object') {
+      const cur = getCurrentCharacterName();
+      let hit = cur ? chat[cur] : undefined;
+      let hitCharacter = cur;
+      if (!hit) {
+        const keys = Object.keys(chat);
+        if (keys.length === 1) {
+          hit = chat[keys[0]];
+          hitCharacter = keys[0];
+        }
+      }
+      if (hit && typeof hit === 'object' && hit.outfit_id) {
+        const floor = Number(hit.floor ?? 0);
+        const stale = floor < getLastMessageId();
+        return {
+          ok: true,
+          source: 'set_outfit',
+          character: hitCharacter,
+          outfit_id: hit.outfit_id,
+          name: hit.name ?? '',
+          floor,
+          reason: hit.reason ?? '',
+          updated_at: hit.updated_at ?? null,
+          stale,
+          note: stale ? `该造型是第 ${floor} 楼设置的, 当前已到第 ${getLastMessageId()} 楼, 可能已过时` : '当前造型',
+        };
+      }
+    }
+  } catch (error) {
+    console.warn(`${TAG}读 set_outfit 记录失败:`, error);
+  }
+
   const setting = readOutfitSourceSetting();
 
   if (setting.variable_path) {
@@ -594,6 +757,95 @@ async function queryOutfit(boundChatId: string) {
   }
 
   return { ok: true, source: 'none', note: '未配置外观来源或读不到, 请勿编造服装' };
+}
+
+/** get_wardrobe: 从衣柜素材库按条件过滤候选 (角色专属与通用都标注来源) */
+async function queryWardrobe(args: { character?: string; scene?: string; season?: string; style?: string; keyword?: string; limit?: number }, boundChatId: string) {
+  if (!chatBoundOk(boundChatId)) {
+    return { ok: false, error: { code: 'chat_mismatch', message: `当前聊天已切换 (绑定 ${boundChatId.slice(0, 10)}), 拒绝读取新聊天资料` } };
+  }
+  const env = await fetchJson<any>(`${ASSETS_BASE}/wardrobe.json`);
+  const raw = env?.rows;
+  const imageBase = env?.image_base ?? `${ASSETS_BASE}/img/outfits/`;
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: { code: 'assets_unavailable', message: '衣柜素材库不可用' } };
+  }
+  const limit = typeof args.limit === 'number' && Number.isInteger(args.limit) && args.limit > 0 ? args.limit : 5;
+  const containsAny = (field: any, filter: string | undefined): boolean => {
+    if (!filter) return true;
+    const f = String(filter).trim();
+    if (!f) return true;
+    const parts = Array.isArray(field) ? field : String(field ?? '').split(/[,、]/);
+    return parts.some((part: any) => {
+      const p = String(part).trim();
+      return p && (p.includes(f) || f.includes(p));
+    });
+  };
+  const charSource = (item: any): '专属' | '通用' | null => {
+    const c = String(item.character ?? '').trim();
+    if (!c) return '通用';
+    if (args.character) {
+      const hit = c.split(/[,、]/).some(x => x.trim().toLowerCase() === String(args.character).trim().toLowerCase());
+      return hit ? '专属' : null;
+    }
+    return '专属';
+  };
+  const matched: any[] = [];
+  for (const item of raw) {
+    const source = charSource(item);
+    if (source === null) continue;
+    if (!containsAny(item.scene, args.scene)) continue;
+    if (!containsAny(item.season, args.season)) continue;
+    if (!containsAny(item.style, args.style)) continue;
+    if (args.keyword) {
+      const kw = String(args.keyword).trim().toLowerCase();
+      const hay = [item.keywords, item.description, item.name].map(x => String(x ?? '').toLowerCase());
+      if (!hay.some(h => h.includes(kw))) continue;
+    }
+    matched.push({ item, source });
+  }
+  const items = matched.slice(0, limit).map(({ item, source }) => ({
+    id: item.id,
+    name: item.name,
+    category: item.category,
+    scene: item.scene,
+    season: item.season,
+    style: item.style,
+    keywords: item.keywords,
+    description: truncateText(item.description, 80),
+    image: imageUrl(imageBase, item.image),
+    source,
+  }));
+  return { ok: true, source: 'assets', total: raw.length, matched: matched.length, limit, items };
+}
+
+/** set_outfit: 把「当前造型」按聊天写入聊天变量 (只改自己那片, 不整表覆盖) */
+async function setOutfit(args: { character: string; outfit_id: string; reason?: string }, boundChatId: string, floor: number) {
+  if (!chatBoundOk(boundChatId)) {
+    return { ok: false, error: { code: 'chat_mismatch', message: `当前聊天已切换 (绑定 ${boundChatId.slice(0, 10)}), 拒绝写入新聊天` } };
+  }
+  if (!args.character || !args.outfit_id) {
+    return { ok: false, error: { code: 'bad_input', message: 'set_outfit 需要 character 与 outfit_id' } };
+  }
+  let name = args.outfit_id;
+  const env = await fetchJson<any>(`${ASSETS_BASE}/wardrobe.json`);
+  const rows = env?.rows;
+  if (Array.isArray(rows)) {
+    const hit = rows.find(o => o.id === args.outfit_id);
+    if (hit?.name) name = hit.name;
+  }
+  const chatKey = String(boundChatId);
+  const vars = getVariables({ type: 'chat' });
+  const chat = { ...(vars?.[chatKey] ?? {}) };
+  chat[args.character] = {
+    outfit_id: args.outfit_id,
+    name,
+    floor,
+    reason: args.reason ?? '',
+    updated_at: Date.now(),
+  };
+  insertOrAssignVariables({ [chatKey]: chat }, { type: 'chat' });
+  return { ok: true, source: 'chat_var', chat_id: chatKey, character: args.character, outfit_id: args.outfit_id, name, floor };
 }
 
 // ---------------------------------------------------------------------------
@@ -668,9 +920,16 @@ function summarizeQuery(tool: string, result: any): string {
     return `角色卡${name}${persona}`;
   }
   if (tool === 'get_outfit') {
+    if (result.source === 'set_outfit') return `外观·set_outfit[${result.name ?? ''}]${result.stale ? '(过时)' : ''}`;
     if (result.source === 'var') return `外观·变量${result.path}`;
     if (result.source === 'worldbook') return `外观·世界书${result.entry}`;
     return '外观·未配置';
+  }
+  if (tool === 'get_wardrobe') {
+    return `衣柜·命中${result.matched ?? 0}/${result.total ?? 0}`;
+  }
+  if (tool === 'set_outfit') {
+    return `已换装·${result.name ?? result.outfit_id ?? ''}`;
   }
   return tool;
 }
