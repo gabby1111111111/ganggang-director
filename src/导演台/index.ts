@@ -171,7 +171,8 @@ interface DshSession {
 
 interface BridgeResponse {
   choices?: { message?: ChatMessage; finish_reason?: string }[];
-  host_session?: { session_id?: string };
+  host_session?: { session_id?: string } | null;
+  bridge?: { session_id?: string };
 }
 
 // ---------------------------------------------------------------------------
@@ -186,11 +187,12 @@ async function postChat(messages: ChatMessage[], host_session: DshSession, tools
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        model: 'host-default',
         stream: false,
         ...(tools ? { tool_choice: 'auto', parallel_tool_calls: false, tools } : {}),
         messages,
+        // 双写会话: 新版桥先读 host_session, 旧版桥只读 dshSession; 两份等价对象都发, 不送 model (旧版只认 default/缺省)
         host_session,
+        dshSession: host_session,
       }),
       signal: controller.signal,
     });
@@ -264,7 +266,7 @@ async function runDirectorRound(dyt_chat_id: string, base_request_id: string, me
         ...(session_id ? { session_id } : {}),
       };
       const resp = await postChatWithRetry(messages, host_session, isLastRound ? undefined : TOOLS);
-      session_id = resp.host_session?.session_id ?? session_id;
+      session_id = resp.bridge?.session_id ?? resp.host_session?.session_id ?? session_id;
 
       const choice = resp.choices?.[0]?.message;
       if (!choice) {
