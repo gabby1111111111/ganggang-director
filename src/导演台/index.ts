@@ -1,7 +1,8 @@
-// 杠杠の导演台 · 阶段 1+3: 导演人设 + 重 roll 防护
+// 杠杠の导演台 · 阶段 1+3+眼睛: 导演人设 + 重 roll 防护 + 三个只读查询工具
 //
-// 监听酒馆新楼 → 把剧情 POST 给本机 ST-bridge (DSH 导演 Agent) → 导演按人设判断这一楼
+// 监听酒馆新楼 → 把剧情 POST 给本机 ST-bridge (the host 导演 Agent) → 导演按人设判断这一楼
 // 该呈现什么 (nothing / show_image / play_music, 阶段 1 假执行只打印) → 回显结果.
+// 只读查询 (get_story_context / get_character_info / get_outfit): await 真实结果并回填 role:'tool'.
 // 阶段 3: 动作登记表持久化, swipe/删除/编辑时作废, 下一楼告知导演.
 // 工具往返协议见 E:\ST-bridge\EXTERNAL-TOOLS.md:
 //   stream:false, 串行, 每次返回一个 tool_call, 按 tool_call_id 回填, 回填用新 request_id,
@@ -26,7 +27,7 @@ const INTERESTING_TYPES = ['normal', 'first_message', 'swipe', 'regenerate'];
 /** 等正文落楼的最长时间 (message_received 在本环境早于文本落楼触发) */
 const WAIT_TEXT_MS = 60_000;
 
-/** 导演人设与判断规则, 随每楼请求注入 (DSH 侧 Agent preset 之上) */
+/** 导演人设与判断规则, 随每楼请求注入 (the host 侧 Agent preset 之上) */
 const DIRECTOR_RULES = `你是酒馆剧情的幕后导演, 每读完毕一楼剧情, 决定现实中要不要呈现画面或音乐。
 
 判断规则:
@@ -35,9 +36,17 @@ const DIRECTOR_RULES = `你是酒馆剧情的幕后导演, 每读完毕一楼剧
 - play_music 只在场景基调明确变化时给 (新场景、氛围转折); 同一场景不重复给同一首。
 - show_image 要给出画面主体与视觉提示词 (场景/人物动作/氛围, 中文)。
 - 宁可安静也不要硬凑: 没有合适的呈现就 nothing。
+查资料 (信息不足时先查, 不要自己猜):
+- 不确定"上一幕/此前剧情"时, 先调 get_story_context。
+- 不确定"在场人物/关系/性格/世界观"时, 先调 get_character_info。
+- 出图要锁定"当前穿着/外观"时, 先调 get_outfit。
+- 查不到 (source 为 none / 返回空) 就明确说"信息不足, 本楼不演", 调 nothing; 绝不自己编造人物、前情或服装。
+- 查资料不计入"呈现动作", 查完按结果再决定 nothing / show_image / play_music。
+
+输出约束:
 - 决定说明放在工具参数里, 最终回复一句话即可, 不要复述剧情。`;
 
-/** 阶段 1 工具: 都在本脚本内假执行 (只打印), 阶段 2/4 接入生图机/调音台真管线 */
+/** 阶段 1 工具: 演出类假执行 (只打印); 只读查询类 await 真实结果并回填 */
 const TOOLS = [
   {
     type: 'function',
@@ -86,11 +95,49 @@ const TOOLS = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'get_story_context',
+      description: '查询最近几楼的前情/剧情上下文 (用于判断上一幕演了什么、场景连续性)',
+      parameters: {
+        type: 'object',
+        properties: {
+          floor: { type: 'number', description: '可选: 查询截至第几楼 (0基) 的上下文; 省略则查到最新楼' },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_character_info',
+      description: '查询当前角色卡与用户人设的核心设定 (人物/关系/性格/世界观)',
+      parameters: {
+        type: 'object',
+        properties: {},
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_outfit',
+      description: '查询当前外观/穿着 (来自用户配置的变量或世界书; 查不到时 source 为 none)',
+      parameters: {
+        type: 'object',
+        properties: {},
+        additionalProperties: false,
+      },
+    },
+  },
 ];
 
 /**
  * 演出类工具白名单 (阶段 3): 只有这些工具才登记进动作登记表.
- * nothing 与后续只读查询类工具 (如 get_story_context) 均不登记; speak 未启用, 留作后续接入.
+ * nothing 与只读查询类工具 (get_story_context 等) 均不登记; speak 未启用, 留作后续接入.
  */
 const PERFORMANCE_TOOLS = new Set(['show_image', 'play_music']);
 
@@ -121,14 +168,14 @@ interface DshSession {
 
 interface BridgeResponse {
   choices?: { message?: ChatMessage; finish_reason?: string }[];
-  dsh_session?: { session_id?: string };
+  host_session?: { session_id?: string };
 }
 
 // ---------------------------------------------------------------------------
 // 与导演对话
 // ---------------------------------------------------------------------------
 
-async function postChat(messages: ChatMessage[], dsh_session: DshSession): Promise<BridgeResponse> {
+async function postChat(messages: ChatMessage[], host_session: DshSession, tools?: typeof TOOLS): Promise<BridgeResponse> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
@@ -136,13 +183,11 @@ async function postChat(messages: ChatMessage[], dsh_session: DshSession): Promi
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        model: 'dsh-default',
+        model: 'host-default',
         stream: false,
-        tool_choice: 'auto',
-        parallel_tool_calls: false,
-        tools: TOOLS,
+        ...(tools ? { tool_choice: 'auto', parallel_tool_calls: false, tools } : {}),
         messages,
-        dsh_session,
+        host_session,
       }),
       signal: controller.signal,
     });
@@ -162,17 +207,17 @@ async function postChat(messages: ChatMessage[], dsh_session: DshSession): Promi
  * 失败重试: 协议要求复用同一 request_id 与相同请求内容, 因此在原地重试而非换 ID.
  * 只重试网络类错误 (fetch/超时) 与 5xx; 4xx (如 409 幂等冲突) 重试必然复现, 直接抛出.
  */
-async function postChatWithRetry(messages: ChatMessage[], dsh_session: DshSession): Promise<BridgeResponse> {
+async function postChatWithRetry(messages: ChatMessage[], host_session: DshSession, tools?: typeof TOOLS): Promise<BridgeResponse> {
   for (let attempt = 1; attempt <= MAX_RETRY; attempt++) {
     try {
-      return await postChat(messages, dsh_session);
+      return await postChat(messages, host_session, tools);
     } catch (error) {
       const status = (error as Error & { status?: number }).status;
       const retryable = status === undefined || status >= 500;
       if (attempt === MAX_RETRY || !retryable) {
         throw error;
       }
-      console.warn(`${TAG}请求失败 (第 ${attempt} 次), 复用 request_id=${dsh_session.request_id} 重试:`, error);
+      console.warn(`${TAG}请求失败 (第 ${attempt} 次), 复用 request_id=${host_session.request_id} 重试:`, error);
       await new Promise(resolve => setTimeout(resolve, 3_000));
     }
   }
@@ -180,13 +225,18 @@ async function postChatWithRetry(messages: ChatMessage[], dsh_session: DshSessio
 }
 
 /**
- * 跑完一个导演回合: 请求 → (工具调用则假执行并回填) → 最终正文.
- * 回填请求使用新的 request_id (`-rN` 后缀), 重试复用同一 request_id.
+ * 跑完一个导演回合: 请求 → (工具调用则真实执行并回填) → 最终正文.
+ * 查询类工具 await 真实结果; 演出类工具阶段 1 假执行. 回填用新 request_id (`-rN` 后缀), 重试复用同一 request_id.
+ * 最后一轮不再提供工具并明确告知轮数用尽, 逼导演直接给结论.
  */
 async function runDirectorRound(dyt_chat_id: string, base_request_id: string, messages: ChatMessage[]) {
   let session_id: string | undefined;
   for (let round = 0; round < MAX_ROUNDS; round++) {
-    const dsh_session: DshSession = {
+    const isLastRound = round === MAX_ROUNDS - 1;
+    if (isLastRound) {
+      messages.push({ role: 'system', content: '轮数已用尽, 这是最后一轮。请不要再调用任何工具, 直接给出你本楼的最终结论。' });
+    }
+    const host_session: DshSession = {
       protocol_version: 1,
       client_id: CLIENT_ID,
       chat_id: dyt_chat_id,
@@ -197,8 +247,8 @@ async function runDirectorRound(dyt_chat_id: string, base_request_id: string, me
       fixed_message_types: [],
       ...(session_id ? { session_id } : {}),
     };
-    const resp = await postChatWithRetry(messages, dsh_session);
-    session_id = resp.dsh_session?.session_id ?? session_id;
+    const resp = await postChatWithRetry(messages, host_session, isLastRound ? undefined : TOOLS);
+    session_id = resp.host_session?.session_id ?? session_id;
 
     const choice = resp.choices?.[0]?.message;
     if (!choice) {
@@ -208,27 +258,22 @@ async function runDirectorRound(dyt_chat_id: string, base_request_id: string, me
     if (choice.tool_calls?.length) {
       messages.push(choice);
       for (const call of choice.tool_calls) {
-        // 回填必须最先做: 协议要求 DSH 原生执行器在等回填, 假执行/登记绝不能挡住它
-        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify({ ok: true }) });
-        try {
-          executeTool(call, base_request_id);
-          beacon(`tool ${base_request_id} ${call.function.name}`);
-          // 登记动作 (阶段 3): 仅演出类工具 (show_image/play_music) 登记, nothing 与查询类工具不登记
-          if (PERFORMANCE_TOOLS.has(call.function.name)) {
-            const [floorStr, ...rest] = base_request_id.split('-');
-            recordAction({
-              key: `${dyt_chat_id}:${base_request_id}`,
-              // 存裸 chat_id (不带 dyt- 前缀), 与入队绑定/作废事件里的裸 chat_id 一致
-              chat_id: dyt_chat_id.replace(/^dyt-/, ''),
-              floor: Number(floorStr),
-              swipe: Number(rest.join('-')) || 0,
-              tool: call.function.name,
-              args: call.function.arguments,
-            });
-          }
-        } catch (error) {
-          // 假执行自身的错误不影响回合继续
-          console.error(`${TAG}工具 ${call.function.name} 假执行出错:`, error);
+        beacon(`tool ${base_request_id} ${call.function.name}`);
+        // 先真实执行 (查询类 await 取资料 / 演出类假执行), 再把结果回填; 任何情况都不写死 {ok:true}
+        const content = await executeToolCall(call, base_request_id);
+        messages.push({ role: 'tool', tool_call_id: call.id, content });
+        // 仅演出类工具登记动作 (查询类/ nothing 不登记)
+        if (PERFORMANCE_TOOLS.has(call.function.name)) {
+          const [floorStr, ...rest] = base_request_id.split('-');
+          recordAction({
+            key: `${dyt_chat_id}:${base_request_id}`,
+            // 存裸 chat_id (不带 dyt- 前缀), 与入队绑定/作废事件里的裸 chat_id 一致
+            chat_id: dyt_chat_id.replace(/^dyt-/, ''),
+            floor: Number(floorStr),
+            swipe: Number(rest.join('-')) || 0,
+            tool: call.function.name,
+            args: call.function.arguments,
+          });
         }
       }
       continue;
@@ -238,6 +283,7 @@ async function runDirectorRound(dyt_chat_id: string, base_request_id: string, me
     beacon(`done ${base_request_id} ${(choice.content ?? '').slice(0, 80).replace(/\s+/g, ' ')}`);
     return;
   }
+  // 正常情况下最后一轮不给工具, 不会走到这里; 兜底提示
   console.warn(`${TAG}导演回合超过 ${MAX_ROUNDS} 轮, 放弃等待`);
   toastr.warn(`导演回合超过 ${MAX_ROUNDS} 轮, 放弃等待`, TAG);
 }
@@ -253,6 +299,246 @@ function executeTool(call: ToolCall, base_request_id: string) {
     const args = JSON.parse(call.function.arguments) as { mood?: string; title?: string };
     toastr.success(`配乐: ${args.title ? `《${args.title}》` : ''}${args.mood ?? ''}`, `${TAG}第 ${floor} 楼`, { timeOut: 30000 });
   }
+}
+
+/** 执行一次工具调用并返回 role:'tool' 的回填内容 (查询类返回真实资料, 演出类返回执行结果) */
+async function executeToolCall(call: ToolCall, base_request_id: string): Promise<string> {
+  const name = call.function.name;
+  try {
+    if (name === 'get_story_context') {
+      return JSON.stringify(await queryStoryContext(parseToolArgs(call.function.arguments)));
+    }
+    if (name === 'get_character_info') {
+      return JSON.stringify(await queryCharacterInfo());
+    }
+    if (name === 'get_outfit') {
+      return JSON.stringify(await queryOutfit());
+    }
+    if (name === 'nothing' || PERFORMANCE_TOOLS.has(name)) {
+      executeTool(call, base_request_id); // 阶段 1 假执行: 日志 + toast
+      return JSON.stringify({ ok: true, action: name });
+    }
+    return JSON.stringify({ ok: false, error: { code: 'unknown_tool', message: `未知工具: ${name}` } });
+  } catch (error) {
+    return JSON.stringify({ ok: false, error: { code: 'exception', message: String((error as Error)?.message ?? error).slice(0, 500) } });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 只读查询工具 (给导演配"眼睛"): 查前情 / 查角色人设 / 查外观
+// ---------------------------------------------------------------------------
+
+function parseToolArgs(raw: string): Record<string, any> {
+  try {
+    const v = JSON.parse(raw || '{}');
+    return v && typeof v === 'object' ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+/** 取父窗口的柏宝书接口; 未就绪时等 st-baibai-book:ready, 超时返回 null */
+async function getBaiBaiBook(timeoutMs = 2500): Promise<any | null> {
+  const parent = window.parent as any;
+  if (parent?.STBaiBaiBook) return parent.STBaiBaiBook;
+  await Promise.race([
+    new Promise<void>(resolve => {
+      parent?.addEventListener?.('st-baibai-book:ready', () => resolve(), { once: true });
+    }),
+    new Promise<void>(resolve => setTimeout(resolve, timeoutMs)),
+  ]);
+  return parent?.STBaiBaiBook ?? null;
+}
+
+/** 剥壳: 去掉代码块与 <pic>/<status>/<update>/<杠杠-…> 等标签, 供导演读正文 */
+function stripMessageForDirector(text: string): string {
+  return String(text ?? '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/[<>]/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/** 过滤给正文 AI 的排版/格式模板句 (世界书/设定里常见), 别把这些当导演指令 */
+function stripFormatTemplate(text: string): string {
+  const bad = /请按.*格式|按以下格式|输出格式|格式如下|字数|字左右|字以内|必须|禁止|不要|请勿|不得|结尾.*输出|开头.*输出/;
+  return String(text ?? '')
+    .split('\n')
+    .filter(line => {
+      const t = line.trim();
+      return t && !bad.test(t);
+    })
+    .join('\n')
+    .trim();
+}
+
+/** 无柏宝书时的降级: 取最近 count 楼 (hide_state:'all') 并剥壳, 标明缺了哪几楼 */
+function recentFloorsFallback(count = 6) {
+  const lastId = getLastMessageId();
+  const from = Math.max(0, lastId - (count - 1));
+  const msgs = getChatMessages(`${from}-${lastId}`, { hide_state: 'all', include_swipes: true }) as any[];
+  const present = new Set(msgs.map(m => m.message_id));
+  const missingFloors: number[] = [];
+  for (let id = from; id <= lastId; id++) {
+    if (!present.has(id)) missingFloors.push(id);
+  }
+  const text = msgs
+    .map(m => {
+      const body = String(m?.message ?? '').trim() || String(m?.swipes?.[m?.swipe_id ?? 0] ?? '').trim();
+      return `[第 ${m.message_id} 楼 ${m.name ?? ''}] ${stripMessageForDirector(body)}`;
+    })
+    .filter(s => s.trim())
+    .join('\n\n');
+  return { source: 'chat_messages', floors: [from, lastId], missingFloors, text };
+}
+
+/** get_story_context: 优先柏宝书 getContextAtFloor, 无则降级最近几楼 */
+async function queryStoryContext(args: { floor?: number }) {
+  const bbb = await getBaiBaiBook();
+  if (bbb) {
+    try {
+      const floor = typeof args.floor === 'number' ? args.floor : getLastMessageId();
+      const ctx = typeof bbb.getContextAtFloor === 'function'
+        ? await bbb.getContextAtFloor({ floor })
+        : null;
+      if (ctx) {
+        return {
+          ok: true,
+          source: 'baibaobook',
+          floor,
+          coverage: ctx.coverage ?? null,
+          text: [ctx.historyBefore?.text, ctx.floorSummary].filter(Boolean).join('\n\n'),
+        };
+      }
+    } catch (error) {
+      console.warn(`${TAG}柏宝书查询失败, 降级到聊天记录:`, error);
+    }
+  }
+  const fb = recentFloorsFallback(6);
+  return { ok: true, ...fb, note: '柏宝书不可用, 已降级到最近楼层聊天记录' };
+}
+
+/** get_character_info: 当前角色卡 + 用户人设 */
+async function queryCharacterInfo() {
+  const out: any = { ok: true, source: 'character_card', character: null, persona: null };
+  try {
+    const char = getCharData('current') as any;
+    if (char) {
+      out.character = {
+        name: char.name,
+        description: char.description,
+        personality: char.personality,
+        scenario: char.scenario,
+        mes_example: char.mes_example,
+      };
+    }
+  } catch (error) {
+    console.warn(`${TAG}读取角色卡失败:`, error);
+  }
+  try {
+    if (getCurrentPersonaName()) {
+      const p = getPersona('current');
+      out.persona = { name: p.name, description: p.description };
+    }
+  } catch (error) {
+    console.warn(`${TAG}读取人设失败:`, error);
+  }
+  if (!out.character && !out.persona) {
+    return { ok: false, error: { code: 'no_data', message: '读不到角色卡与用户人设' } };
+  }
+  return out;
+}
+
+/** 「外观来源」设置: 变量路径 / 世界书条目名, 默认都为空 */
+const OutfitSourceSetting = z.object({
+  variable_path: z.string().default(''),
+  worldbook_entry: z.string().default(''),
+});
+const OUTFIT_SOURCE_KEY = '导演台外观来源';
+
+function readOutfitSourceSetting(): z.infer<typeof OutfitSourceSetting> {
+  try {
+    const vars = getVariables({ type: 'script', script_id: getScriptId() });
+    return OutfitSourceSetting.parse(vars[OUTFIT_SOURCE_KEY]);
+  } catch {
+    return { variable_path: '', worldbook_entry: '' };
+  }
+}
+
+/** 按点路径取值 (不依赖 lodash, 支持 a.b.c) */
+function getPath(obj: any, path: string): any {
+  let cur = obj;
+  for (const key of path.split('.')) {
+    if (cur == null) return undefined;
+    cur = cur[key];
+  }
+  return cur;
+}
+
+/** 按条目名在角色/聊天/全局世界书里找一个启用的条目 */
+async function findWorldbookEntryByName(entryName: string): Promise<{ worldbook: string; content: string } | null> {
+  const candidates: string[] = [];
+  try {
+    const cb = getCharWorldbookNames('current');
+    if (cb?.primary) candidates.push(cb.primary);
+    if (cb?.additional) candidates.push(...cb.additional);
+  } catch { /* ignore */ }
+  try {
+    const cw = getChatWorldbookName('current');
+    if (cw) candidates.push(cw);
+  } catch { /* ignore */ }
+  try {
+    candidates.push(...getGlobalWorldbookNames());
+  } catch { /* ignore */ }
+
+  for (const name of candidates) {
+    try {
+      const entries = await getWorldbook(name);
+      const hit = entries.find(e => e.enabled && e.name === entryName);
+      if (hit) return { worldbook: name, content: hit.content };
+    } catch { /* 某本世界书读不到就跳过 */ }
+  }
+  return null;
+}
+
+/** get_outfit: 从变量路径或世界书条目读外观, 空/读不到返回 source:'none' (绝不编) */
+async function queryOutfit() {
+  const setting = readOutfitSourceSetting();
+
+  if (setting.variable_path) {
+    try {
+      let value: any;
+      const msgVars = getVariables({ type: 'message', message_id: 'latest' });
+      value = getPath(msgVars, setting.variable_path);
+      if (value === undefined) {
+        const chatVars = getVariables({ type: 'chat' });
+        value = getPath(chatVars, setting.variable_path);
+      }
+      if (value !== undefined && value !== null && String(value).trim() !== '') {
+        return { ok: true, source: 'var', path: setting.variable_path, value };
+      }
+    } catch (error) {
+      console.warn(`${TAG}读外观变量失败:`, error);
+    }
+  }
+
+  if (setting.worldbook_entry) {
+    try {
+      const hit = await findWorldbookEntryByName(setting.worldbook_entry);
+      if (hit) {
+        const content = stripFormatTemplate(hit.content);
+        if (content) {
+          return { ok: true, source: 'worldbook', entry: setting.worldbook_entry, worldbook: hit.worldbook, text: content };
+        }
+      }
+    } catch (error) {
+      console.warn(`${TAG}读外观世界书失败:`, error);
+    }
+  }
+
+  return { ok: true, source: 'none', note: '未配置外观来源或读不到, 请勿编造服装' };
 }
 
 // ---------------------------------------------------------------------------
@@ -446,7 +732,7 @@ async function handleFloorInner(message_id: number, chat_id: string) {
       content:
         (pendingVoid ? `${pendingVoid.text}\n\n` : '') +
         `第 ${message_id} 楼剧情已生成 (swipe ${swipe_id})。` +
-        `请阅读以下内容, 按你的判断调用工具 (nothing / show_image / play_music):\n\n${text}`,
+        `请阅读以下内容, 按你的判断调用工具 (nothing / show_image / play_music; 信息不足可先查 get_story_context / get_character_info / get_outfit):\n\n${text}`,
     },
   ];
   await runDirectorRound(`dyt-${chat_id}`, `${message_id}-${swipe_id}`, messages);
@@ -501,6 +787,9 @@ $(() => {
       voidActionsFor(chat_id, message_id, '楼层编辑');
     }
   });
-  console.info(`${TAG}已加载 (阶段 1+3), 监听新楼中 (桥: ${BRIDGE_URL})`);
+  console.info(`${TAG}已加载 (阶段 1+3+只读工具), 监听新楼中 (桥: ${BRIDGE_URL})`);
   toastr.success('导演出勤, 剧情到了就叫!', TAG);
+  $(window).on('pagehide', () => {
+    console.info(`${TAG}脚本卸载`);
+  });
 });
