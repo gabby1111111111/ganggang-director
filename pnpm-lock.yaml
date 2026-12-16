@@ -4226,8 +4226,13 @@ packages:
     resolution: {integrity: sha512-YVGIj2kamLSTxw6NsZjoBxfSwsn0ycdesmc4p+Q21c5zPuZ1pl+NfxVdxPtdHvmNVOQ6XSYG4AUtyt/Fi7D16Q==}
     engines: {node: '>=10'}
 
+<<<<<<< HEAD
   ws@8.23.2:
     resolution: {integrity: sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==}
+=======
+  ws@8.23.3:
+    resolution: {integrity: sha512-ezVYJPCegmCKBHT601xMRCmEkPIfkpOPwDjbAtrqG2JTYl5BlJgC5EUDoHRCq81oSMoqA0Tr0S4pns1xtL+PSg==}
+>>>>>>> dad016e2cc207bf2c1b828b30b83f1a7d13469fb
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -5825,7 +5830,11 @@ snapshots:
       cors: 2.8.6
       debug: 4.4.3
       engine.io-parser: 5.2.3
+<<<<<<< HEAD
       ws: 8.23.2
+=======
+      ws: 8.23.3
+>>>>>>> dad016e2cc207bf2c1b828b30b83f1a7d13469fb
     transitivePeerDependencies:
       - bufferutil
       - supports-color
@@ -7791,7 +7800,11 @@ snapshots:
   socket.io-adapter@2.5.9:
     dependencies:
       debug: 4.4.3
+<<<<<<< HEAD
       ws: 8.23.2
+=======
+      ws: 8.23.3
+>>>>>>> dad016e2cc207bf2c1b828b30b83f1a7d13469fb
     transitivePeerDependencies:
       - bufferutil
       - supports-color
@@ -8558,7 +8571,11 @@ snapshots:
       string-width: 4.2.3
       strip-ansi: 6.0.1
 
+<<<<<<< HEAD
   ws@8.23.2: {}
+=======
+  ws@8.23.3: {}
+>>>>>>> dad016e2cc207bf2c1b828b30b83f1a7d13469fb
 
   xdg-app-paths@5.5.1:
     dependencies:
