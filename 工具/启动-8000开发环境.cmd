@@ -46,7 +46,14 @@ if "%ERRORLEVEL%"=="0" (
     exit /b 1
   )
   echo [START] Launching Local Assets Service on port 5500 ^(LAN 0.0.0.0^)...
-  start "Director Assets Service (5500)" /D "%~dp0.." cmd /k "set "HOST=0.0.0.0"&& node "%SVC%""
+  if exist "%~dp0.env.local" (
+    echo [ENV] Loading local config from .env.local
+    for /f "usebackq eol=# tokens=1,* delims==" %%a in ("%~dp0.env.local") do set "%%a=%%b"
+  ) else (
+    echo [WARN] .env.local not found; starting with HOST=0.0.0.0 only.
+    set "HOST=0.0.0.0"
+  )
+  start "Director Assets Service (5500)" /D "%~dp0.." cmd /k "node "%SVC%""
 )
 
 echo.

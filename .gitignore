@@ -17,3 +17,5 @@ HANDOFF*.md
 out/
 .workbuddy/
 _对面源码只读/
+.env.local
+*.env.local
