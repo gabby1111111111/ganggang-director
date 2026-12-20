@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-19",
+  "default_provider": "doubao",
+  "default_voice_id": "ICL_uranus_zh_male_chenwenyouya_tob",
+  "note": "角色短台词语音提示音映射表（零密钥，凭据由 5500 本机后端动态读取）。当前主力引擎为豆包 seed-tts-2.0（<1s 极速合成），后续充值 Fish 后可直接改 provider 为 fish 复用克隆音色。",
+  "characters": [
+    {
+      "id": "xzn",
+      "names": ["谢昭南", "xzn"],
+      "provider": "doubao",
+      "voice_id": "ICL_uranus_zh_male_chenwenyouya_tob",
+      "fish_voice_id": "ee0a2c89d5c04288a695e741a748b8a9"
+    },
+    {
+      "id": "dgou",
+      "names": ["d狗", "dgou", "deepseek", "ddog"],
+      "provider": "doubao",
+      "voice_id": "zh_male_kailangdidi_uranus_bigtts"
+    },
+    {
+      "id": "ganggang",
+      "names": ["杠杠", "ganggang", "gabby", "白珈珩", "user"],
+      "provider": "doubao",
+      "voice_id": "ICL_uranus_zh_female_zhixingwenwan_tob",
+      "fish_voice_id": "4f25ceb3b95241308fd5c2bfe144f6de"
+    },
+    {
+      "id": "zz",
+      "names": ["邹峥", "zz"],
+      "provider": "doubao",
+      "voice_id": "ICL_uranus_zh_male_chenwenyouya_tob",
+      "fish_voice_id": "2949b4d041e449be910bdfff8854c9c0"
+    },
+    {
+      "id": "jiangwenyuan",
+      "names": ["江闻远", "jiangwenyuan"],
+      "provider": "doubao",
+      "voice_id": "ICL_uranus_zh_male_chenwenyouya_tob",
+      "fish_voice_id": "dd9124d812334ca6882b7746ed5676bb"
+    },
+    {
+      "id": "luzhiheng",
+      "names": ["陆之衡", "luzhiheng"],
+      "provider": "doubao",
+      "voice_id": "zh_male_kailangdidi_uranus_bigtts",
+      "fish_voice_id": "32f63907d01246959ad8d9c71fcff5ed"
+    },
+    {
+      "id": "qinyu",
+      "names": ["秦聿", "qinyu"],
+      "provider": "doubao",
+      "voice_id": "ICL_uranus_zh_male_chenwenyouya_tob"
+    }
+  ]
+}

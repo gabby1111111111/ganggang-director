@@ -12,5 +12,8 @@ pnpm-debug.log*
 auto-imports.d.ts
 components.d.ts
 
-# 本机交接文档, 含局域网/账号等敏感信息, 只留本地
-HANDOFF.md
+# 本机交接文档与临时参考目录, 含局域网/账号等敏感信息, 只留本地
+HANDOFF*.md
+out/
+.workbuddy/
+_对面源码只读/

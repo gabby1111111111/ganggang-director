@@ -13,10 +13,43 @@ try {
   (top.window.__daoyantai_m ??= { importedAt: Date.now() });
 } catch { /* ignore */ }
 
+import { mountDirectorUi, type DirectorWorkbenchBridge, type DirectorTimelineItem } from './workbench';
+
 const TAG = '【导演台】';
-const BRIDGE_URL = 'http://127.0.0.1:43121/v1/chat/completions';
 const CLIENT_ID = 'daoyantai';
 const TASK_ID = 'director';
+
+/** 工作台/设置抽屉统一刷新通知 (配置变化/出图/语音/BGM/色卡/作废/切聊天/恢复完成) */
+const workbenchListeners = new Set<() => void>();
+function notifyWorkbench() {
+  for (const listener of [...workbenchListeners]) {
+    try {
+      listener();
+    } catch (error) {
+      console.warn(`${TAG}工作台刷新监听异常:`, error);
+    }
+  }
+}
+/** 轻量语音播放态监听 (只就地更新语音按钮, 绝不触发工作台整面板 innerHTML 重绘) */
+const workbenchVoiceListeners = new Set<() => void>();
+function notifyWorkbenchVoice() {
+  for (const listener of [...workbenchVoiceListeners]) {
+    try {
+      listener();
+    } catch (error) {
+      console.warn(`${TAG}工作台语音态监听异常:`, error);
+    }
+  }
+}
+/** 按酒馆端口隔离 DSH 持久会话: 8000 开发环境走 dyt-dev-, 其余(如 8001 纯玩)走 dyt- */
+function getSessionPrefix(): string {
+  try {
+    const port = window.parent?.location?.port || window.location.port;
+    return port === '8000' ? 'dyt-dev-' : 'dyt-';
+  } catch {
+    return 'dyt-';
+  }
+}
 const REQUEST_TIMEOUT_MS = 120_000;
 /** 网络失败重试次数 (同 request_id 同内容, 符合桥的去重协议) */
 const MAX_RETRY = 2;
@@ -30,8 +63,229 @@ const WAIT_TEXT_MS = 60_000;
 /** 临时调试足迹开关: 验完可一键删除 (删本常量 + 下方 debugTrace、recordDebug*、summarizeQuery、emitDebugTrace 及 runDirectorRound/executeToolCall 里的调用点) */
 const DEBUG_BEACON = true;
 
+/** 动态解析 5500 本地服务源: 电脑走 127.0.0.1/localhost, 手机局域网自动走 192.168.x.x */
+function getLocalSvcOrigin(): string {
+  try {
+    const h = window.parent?.location?.hostname || window.location.hostname || 'localhost';
+    return `http://${h}:5500`;
+  } catch {
+    return 'http://localhost:5500';
+  }
+}
+const LOCAL_SVC_ORIGIN = getLocalSvcOrigin();
+/** 经 5500 /api/bridge 反代到本机 127.0.0.1:43121，电脑与手机局域网均可直连 */
+const BRIDGE_URL = `${LOCAL_SVC_ORIGIN}/api/bridge`;
 /** 生图素材库 (角色四视图 + 衣柜) 的静态资源根; 与脚本同端口 5500, 酒馆里直接可 fetch */
-const ASSETS_BASE = 'http://localhost:5500/assets';
+const ASSETS_BASE = `${LOCAL_SVC_ORIGIN}/assets`;
+const IMAGE_GENERATE_URL = `${LOCAL_SVC_ORIGIN}/api/generate-image`;
+const JUDGE_SHOTS_URL = `${LOCAL_SVC_ORIGIN}/api/judge-shots`;
+const SAKUGA_PALETTE_URL = `${LOCAL_SVC_ORIGIN}/api/sakuga-palette`;
+const BGM_SEARCH_URL = `${LOCAL_SVC_ORIGIN}/api/bgm-search`;
+const BGM_CANDIDATES_URL = `${LOCAL_SVC_ORIGIN}/api/bgm-candidates`;
+const POSES_QUERY_URL = `${LOCAL_SVC_ORIGIN}/api/poses`;
+const TTS_SPEAK_URL = `${LOCAL_SVC_ORIGIN}/api/tts`;
+/** 色卡实抽可能要下载视频+ffmpeg 抽帧, 给足超时 */
+const PALETTE_TIMEOUT_MS = 45_000;
+/** 导演台运行开关 (存脚本变量, 8000 默认开调试弹窗, 8001 纯玩默认静默调试弹窗) */
+const DIRECTOR_CONFIG_KEY = '导演台设置';
+const DIRECTOR_WORKBENCH_UI_KEY = '导演台工作台UI';
+type WorkbenchThemeMode = 'follow' | 'day' | 'night';
+interface DirectorWorkbenchUiPrefs {
+  themeMode: WorkbenchThemeMode;
+  compactThumbnails: boolean;
+  orbPosition: { x: number; y: number } | null;
+  panelPosition: { x: number; y: number } | null;
+}
+const DEFAULT_WORKBENCH_UI_PREFS: DirectorWorkbenchUiPrefs = {
+  themeMode: 'follow',
+  compactThumbnails: true,
+  orbPosition: null,
+  panelPosition: null,
+};
+function readWorkbenchPosition(value: unknown): { x: number; y: number } | null {
+  if (!value || typeof value !== 'object') return null;
+  const { x, y } = value as { x?: unknown; y?: unknown };
+  if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y)) return null;
+  return { x, y };
+}
+function getWorkbenchUiPrefs(): DirectorWorkbenchUiPrefs {
+  try {
+    const vars = getVariables({ type: 'script', script_id: getScriptId() }) as Record<string, any>;
+    const saved = vars?.[DIRECTOR_WORKBENCH_UI_KEY];
+    if (!saved || typeof saved !== 'object') return { ...DEFAULT_WORKBENCH_UI_PREFS };
+    return {
+      themeMode: saved.themeMode === 'day' || saved.themeMode === 'night' ? saved.themeMode : 'follow',
+      compactThumbnails: typeof saved.compactThumbnails === 'boolean' ? saved.compactThumbnails : true,
+      orbPosition: readWorkbenchPosition(saved.orbPosition),
+      panelPosition: readWorkbenchPosition(saved.panelPosition),
+    };
+  } catch (error) {
+    console.warn(`${TAG}读取工作台偏好失败:`, error);
+    return { ...DEFAULT_WORKBENCH_UI_PREFS };
+  }
+}
+function saveWorkbenchUiPrefs(prefs: DirectorWorkbenchUiPrefs) {
+  try {
+    insertOrAssignVariables(
+      {
+        [DIRECTOR_WORKBENCH_UI_KEY]: {
+          themeMode: prefs.themeMode === 'day' || prefs.themeMode === 'night' ? prefs.themeMode : 'follow',
+          compactThumbnails: prefs.compactThumbnails !== false,
+          orbPosition: readWorkbenchPosition(prefs.orbPosition),
+          panelPosition: readWorkbenchPosition(prefs.panelPosition),
+        },
+      },
+      { type: 'script', script_id: getScriptId() },
+    );
+  } catch (error) {
+    console.warn(`${TAG}保存工作台偏好失败:`, error);
+  }
+}
+interface DirectorConfig {
+  image_enabled: boolean;
+  bgm_enabled: boolean;
+  tts_enabled: boolean;
+  debug_toast: boolean;
+  /** 每幕并发拍摄的机位数量 (默认 3 台机位多视角抽卡) */
+  camera_count: number;
+}
+function getDirectorConfig(): DirectorConfig {
+  const isDev = getSessionPrefix() === 'dyt-dev-';
+  const defaults: DirectorConfig = { image_enabled: true, bgm_enabled: true, tts_enabled: true, debug_toast: isDev, camera_count: 3 };
+  try {
+    const vars = getVariables({ type: 'script', script_id: getScriptId() }) as Record<string, any>;
+    const saved = vars?.[DIRECTOR_CONFIG_KEY];
+    if (saved && typeof saved === 'object') {
+      const cnt = Number(saved.camera_count);
+      return {
+        image_enabled: saved.image_enabled !== false,
+        bgm_enabled: saved.bgm_enabled !== false,
+        tts_enabled: saved.tts_enabled !== false,
+        debug_toast: typeof saved.debug_toast === 'boolean' ? saved.debug_toast : isDev,
+        camera_count: Number.isInteger(cnt) && cnt >= 1 && cnt <= 3 ? cnt : 3,
+      };
+    }
+  } catch {
+    /* ignore */
+  }
+  return defaults;
+}
+function getActiveTools() {
+  const cfg = getDirectorConfig();
+  return TOOLS.filter(t => {
+    const n = t.function.name;
+    if (!cfg.image_enabled && (n === 'show_image' || n === 'pick_palette' || n === 'get_poses')) return false;
+    if (!cfg.bgm_enabled && (n === 'play_music' || n === 'get_bgm_candidates')) return false;
+    if (!cfg.tts_enabled && n === 'speak') return false;
+    return true;
+  });
+}
+function updateConfig(patch: Partial<DirectorConfig>): DirectorConfig {
+  const next = { ...getDirectorConfig(), ...patch };
+  insertOrAssignVariables({ [DIRECTOR_CONFIG_KEY]: next }, { type: 'script', script_id: getScriptId() });
+  console.info(`${TAG}配置已更新:`, next);
+  notifyWorkbench();
+  return next;
+}
+try {
+  (top.window as any).__daoyantaiSetConfig = (patch: Partial<DirectorConfig>) => updateConfig(patch);
+} catch {
+  /* ignore */
+}
+
+/** 聊天变量: 当前色卡 / 最近一张有效成图 / 最近 2 楼已用机位 / 楼层剧照持久化索引 (均按 boundChatId 分片存放) */
+const CHAT_PALETTE_KEY = '导演台当前色卡';
+const CHAT_LAST_IMAGE_KEY = '导演台最近成图';
+const CHAT_RECENT_CAMERAS_KEY = '导演台最近机位';
+const CHAT_SHOTS_INDEX_KEY = '导演台楼层剧照索引';
+const CHAT_VOICES_INDEX_KEY = '导演台楼层语音索引';
+const GALLERY_FOLDER_NAME = 'ganggang-director-shots';
+/** 正在后台出图的楼层集合 (供悬浮球角标显示在途拍摄数) */
+const activeShootingFloors = new Set<number>();
+
+/** 6 种电影机位硬轮换池 (吸收 director-camera 情绪→机位映射 + shot-director 具体空间遮挡语法) */
+const CAMERA_POOL = [
+  {
+    id: 'ots_closeup',
+    name: '越肩特写',
+    mood: '暧昧/试探/温柔对视',
+    prompt: '越肩近景特写（Over-the-Shoulder Close-up），前景一侧是另一人略微虚化的肩颈与发丝，焦点精准锁在主体眼神与微表情上，切掉下半身',
+  },
+  {
+    id: 'foreground_occlusion',
+    name: '前景遮挡局部特写',
+    mood: '克制/心动/递物细节',
+    prompt: '前景局部遮挡近景特写，画面左下或右下角用虚化前景物件（杯沿/伞檐/门框/桌角/台灯边）切出一角纵深，聚焦手部微动作与半张侧脸表情',
+  },
+  {
+    id: 'low_angle_up',
+    name: '低机位微仰拍',
+    mood: '压迫/气场/身高差/逆光',
+    prompt: '低机位微仰斜拍，从腰部或桌面高度斜向上仰视，突出人物身高落差与肩线压迫感，上方留出通透逆光天空或顶灯光晕',
+  },
+  {
+    id: 'high_angle_down',
+    name: '高角度斜俯拍',
+    mood: '慵懒/倦怠/窝沙发/脆弱',
+    prompt: '高角度 45 度斜俯拍，从斜上方俯视人物蜷坐或倚靠的慵懒轮廓与环境光影，打破平视对称感',
+  },
+  {
+    id: 'diagonal_two_shot',
+    name: '斜侧近景双人',
+    mood: '对峙/并肩/呼吸贴近',
+    prompt: '45 度斜侧切入的近景构图，人物一前一后形成斜向纵深而非左右平排站桩，突出视线交错与近距离呼吸感',
+  },
+  {
+    id: 'wide_negative_space',
+    name: '大留白情绪中景',
+    mood: '转场/余韵/孤独/街景',
+    prompt: '三分法偏置大留白情绪中景，人物只占画面约三分之一，另外三分之二用通透的环境光影、建筑线条或夜空留白渲染氛围',
+  },
+] as const;
+
+type CameraTypeId = (typeof CAMERA_POOL)[number]['id'];
+
+function pickMultiCameras(
+  requestedType: string | undefined,
+  requestedCamera: string,
+  recentIds: string[],
+  count: number,
+): { id: CameraTypeId; name: string; finalCamera: string; autoRotated: boolean }[] {
+  const first = pickRotatedCamera(requestedType, requestedCamera, recentIds);
+  const result = [first];
+  const used = new Set<string>([first.id]);
+  const recentSet = new Set(recentIds.slice(-2));
+  // 优先选非最近用过的互补机位，不够再从剩余池子补齐
+  const prefer = CAMERA_POOL.filter(c => !used.has(c.id) && !recentSet.has(c.id));
+  const rest = CAMERA_POOL.filter(c => !used.has(c.id) && recentSet.has(c.id));
+  const candidates = [...prefer, ...rest];
+  for (const c of candidates) {
+    if (result.length >= count) break;
+    used.add(c.id);
+    result.push({ id: c.id, name: c.name, finalCamera: c.prompt, autoRotated: true });
+  }
+  return result;
+}
+
+function pickRotatedCamera(
+  requestedType: string | undefined,
+  requestedCamera: string,
+  recentIds: string[],
+): { id: CameraTypeId; name: string; finalCamera: string; autoRotated: boolean } {
+  const recentSet = new Set(recentIds.slice(-2));
+  const hit = CAMERA_POOL.find(c => c.id === requestedType);
+  const looksBoring = !requestedCamera || /平视.*全景|正面全身|摆拍/.test(requestedCamera);
+  if (hit && !recentSet.has(hit.id) && !looksBoring) {
+    return { id: hit.id, name: hit.name, finalCamera: requestedCamera, autoRotated: false };
+  }
+  const available = CAMERA_POOL.filter(c => !recentSet.has(c.id));
+  const fallback = available[Math.floor(Math.random() * available.length)] || CAMERA_POOL[0];
+  const merged =
+    !looksBoring && requestedCamera
+      ? `${fallback.prompt}；补充要求：${requestedCamera}`
+      : fallback.prompt;
+  return { id: fallback.id, name: fallback.name, finalCamera: merged, autoRotated: true };
+}
 /** 素材库请求超时: 拿不到就降级/报错, 不拖全局队列 */
 const ASSETS_TIMEOUT_MS = 1500;
 
@@ -41,9 +295,25 @@ const DIRECTOR_RULES = `你是酒馆剧情的幕后导演, 每读完毕一楼剧
 判断规则:
 - 关键楼 (考虑 show_image): 强情绪转折、新地点/新角色登场、重要物件或承诺、战斗或亲密时刻、有明确"画面感"的描写。
 - 过场楼 (通常 nothing): 日常对话、内心独白、信息量低、赶路或等待。
-- play_music 只在场景基调明确变化时给 (新场景、氛围转折); 同一场景不重复给同一首。
+- play_music 只在场景基调明确变化时给 (新场景、氛围转折); 同一场景不重复给同一首。切歌前优先调 get_bgm_candidates({ mood }) 从用户的精选网易云歌单里挑一首最贴合氛围的歌，再把 song_id / title / artist 传给 play_music 播放。
+- speak (角色专属回复提示音): 如果本楼有鲜活的角色对白，优先挑最抓人的 1 句极短台词 (严格 ≤20 字) 调 speak 用角色声音轻播一声，替代冰冷回复提示音（可与 show_image / play_music 同一楼同时调用，互不冲突）；纯旁白或平淡楼不调。
 - show_image 要给出画面主体与视觉提示词 (场景/人物动作/氛围, 中文)。
 - 宁可安静也不要硬凑: 没有合适的呈现就 nothing。
+
+出图配方 (show_image):
+- 单瞬间原文切片: show_image 的 prompt 优先直接剪出本楼最有张力的 1~2 个自然段原文细节 (约 150~300 字, 保留感官细节、去掉前后无关时间点与手机消息), 不要过度概括成干瘪摘要, 也不要硬塞整楼多个时间点。
+- 色卡粘性: 同场景/同时间段默认延续当前聊天已定的色卡 (无需每楼重抽, 也不要在 show_image 里自己编色卡); 仅在地点、时间或氛围发生明显变化时, 才先调 pick_palette 换一套新色卡。
+- 镜头与姿势防无聊铁律 (严禁平视摆拍全景! 禁止写"电影感/高级/4K"等空话, 必须写具体空间与遮挡):
+  - 每次 show_image 必须从以下 6 种机位中选择 camera_type（且严禁复用本楼提示里列出的「最近已用机位」）：
+    · ots_closeup（越肩特写）：暧昧/试探/温柔对视
+    · foreground_occlusion（前景遮挡局部特写）：克制/心动/递物细节
+    · low_angle_up（低机位微仰拍）：压迫/气场/身高差/逆光
+    · high_angle_down（高角度斜俯拍）：慵懒/倦怠/窝沙发/脆弱
+    · diagonal_two_shot（斜侧近景双人）：对峙/并肩/呼吸贴近
+    · wide_negative_space（大留白情绪中景）：转场/余韵/孤独/街景
+  - 遇到强亲密或大幅度肢体互动戏，可先调 get_poses（双人查 group="couple"，单人查 "upper"/"standard"）传 pose_id；日常对话戏优先靠 camera_type + camera 电影机位轮换。
+- 参考图与上一幕策略: 优先用「角色四视图 + 服装锁定 + 色卡粘性 + 电影机位轮换」保证一致性与高级感; use_prev_image 默认务必为 false (避免把两楼画成找不同)。
+
 查资料 (信息不足时先查, 不要自己猜):
 - 不确定"上一幕/此前剧情"时, 先调 get_story_context。
 - 不确定"在场人物/关系/性格/世界观"时, 先调 get_character_info。
@@ -53,6 +323,8 @@ const DIRECTOR_RULES = `你是酒馆剧情的幕后导演, 每读完毕一楼剧
 
 换装 (get_wardrobe / set_outfit):
 - 剧情明确写「换衣服/换了身衣服」→ 按剧情描述调 get_wardrobe, 命中后 set_outfit 记下这一套。
+- 剧情首次出现某角色的具体穿着 (且不是衣柜套装) 或换装/跨天换衣时 → 先调一次 set_outfit({ character, custom_outfit }) 把原文里的完整服装描述锁定下来。
+- 未换装的后续楼层无需重调 set_outfit; 系统会在 show_image 出图时自动强制带上已锁定的服装描述, 不会飘。
 - 剧情没提换装 → 先 get_outfit 看当前造型, 有就保持上一次那套, 不要重挑。
 - 只有地点/时间/场合发生明显变化 (如外出→家居、白天→睡前、通勤→派对) 才重新 get_wardrobe 挑一套。
 - 每楼最多换一次 (set_outfit 最多调一次)。
@@ -87,14 +359,96 @@ const TOOLS = [
     type: 'function',
     function: {
       name: 'show_image',
-      description: '在现实中呈现一幅画面',
+      description: '在现实中真实绘制并呈现一幅画面 (后台异步出图, 会自动贴到对应楼层下方)',
       parameters: {
         type: 'object',
         properties: {
           subject: { type: 'string', description: '画面主体' },
-          prompt: { type: 'string', description: '视觉提示词: 场景/人物动作/氛围' },
+          camera_type: {
+            type: 'string',
+            enum: ['ots_closeup', 'foreground_occlusion', 'low_angle_up', 'high_angle_down', 'diagonal_two_shot', 'wide_negative_space'],
+            description: '必填: 电影机位类型 (不得重复本聊天最近 2 楼已用机位)',
+          },
+          camera: {
+            type: 'string',
+            description: '必填: 具体空间与遮挡镜头描述 (禁止写"电影感/高级"空话, 禁止平视摆拍全景)',
+          },
+          prompt: {
+            type: 'string',
+            description:
+              '视觉提示词: 优先直接剪出本楼最有张力的 1~2 个自然段原文细节 (约 150~300 字, 保留感官细节, 去掉无关时间点与手机消息), 再加场景/人物动作/构图/光线/氛围',
+          },
+          pose_id: {
+            type: 'string',
+            description: '推荐: 从 get_poses 选中的姿势 id (如双人斜侧/俯视/仰视姿势照, 作为第 3 张姿势机位参考)',
+          },
+          characters: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '可选: 出场角色名或 id (最多 2 个, 如 ["dgou", "杠杠"]), 用于挂载角色四视图参考',
+          },
+          outfit_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '可选: 服装 id (来自 get_wardrobe / set_outfit); 省略时自动沿用当前聊天的造型记忆',
+          },
+          style: { type: 'string', description: '可选: 画风 id (如 style_kr_minimal / style_jp_painterly)' },
+          use_prev_image: {
+            type: 'boolean',
+            description: '默认 false; 仅极端需要延续固定室内道具时传 true (一般不传, 避免两楼画成找不同)',
+          },
         },
-        required: ['subject', 'prompt'],
+        required: ['subject', 'camera_type', 'camera', 'prompt'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_poses',
+      description: '从姿势参考库 (1439 张, 含 275 张双人多角度姿势照) 按单双人/角度/关键词检索姿势候选 (只读查询)',
+      parameters: {
+        type: 'object',
+        properties: {
+          group: { type: 'string', enum: ['couple', 'upper', 'standard', 'sexy', 'all'], description: '双人互动选 couple, 单人半身特写选 upper, 单人全身选 standard' },
+          keyword: { type: 'string', description: '可选: 分类或动作词 (如 贴脸 / 坐位 / 立位 / 侧卧 / 托腮)' },
+          angle: { type: 'string', description: '可选: 推荐优先传 斜侧 / 俯视 / 仰视 打破平视无聊感' },
+          limit: { type: 'number', description: '可选: 返回条数, 默认 8' },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'pick_palette',
+      description:
+        '切换当前聊天的配色色卡: 从 Sakugabooru 实时抽一套 7 色大师色卡并记到本聊天。同场景/同时间段默认沿用已定色卡, 无需调用; 只有地点/时间/氛围明显变化时才调用',
+      parameters: {
+        type: 'object',
+        properties: {
+          reason: { type: 'string', description: '可选: 为什么换色卡 (一句话, 如 场景切换到雨夜天台)' },
+          tags: { type: 'string', description: '可选: Sakugabooru 检索标签 (空格分隔); 省略用默认 character_acting lighting ...' },
+          mood: { type: 'string', description: '可选: 氛围关键词 (如 冷雨夜 / 暖阳午后)' },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_bgm_candidates',
+      description: '从用户的精选网易云歌单中按场景氛围抽取候选歌曲列表 (只读查询, 挑好后再调 play_music)',
+      parameters: {
+        type: 'object',
+        properties: {
+          mood: { type: 'string', description: '当前场景氛围词 (如 暧昧微醺 / 古典安静 / 居家做饭 / 活力逛街 / 情绪冲突)' },
+          playlist_id: { type: 'string', description: '可选: 指定歌单 ID' },
+          count: { type: 'number', description: '可选: 返回候选首数, 默认 6' },
+        },
         additionalProperties: false,
       },
     },
@@ -103,14 +457,33 @@ const TOOLS = [
     type: 'function',
     function: {
       name: 'play_music',
-      description: '为当前场景配乐',
+      description: '为当前场景真实检索并播放背景音乐 (仅在场景/情绪基调明显变化时切换, 优先传 get_bgm_candidates 返回的 song_id)',
       parameters: {
         type: 'object',
         properties: {
-          mood: { type: 'string', description: '曲风与情绪' },
+          mood: { type: 'string', description: '曲风与情绪 (如 深夜微凉 Lo-fi / 晴朗轻快钢琴)' },
+          song_id: { type: 'string', description: '强烈推荐: 从 get_bgm_candidates 选中的网易云歌曲 song_id (一步直出播放链接)' },
           title: { type: 'string', description: '可选: 具体歌名' },
+          artist: { type: 'string', description: '可选: 歌手或作曲家名' },
+          action: { type: 'string', enum: ['play', 'stop'], description: '可选: 默认 play, 需要静默停止音乐时传 stop' },
         },
         required: ['mood'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'speak',
+      description: '用角色专属音色轻播 1 句 ≤20 字的本楼短台词，替代冰冷的 AI 回复提示音 (纯旁白楼不调)',
+      parameters: {
+        type: 'object',
+        properties: {
+          character: { type: 'string', description: '说话的角色名或 id (如 谢昭南 / d狗 / 邹峥)' },
+          line: { type: 'string', description: '本楼最抓人的 1 句极短台词，严格控制在 20 字以内' },
+        },
+        required: ['character', 'line'],
         additionalProperties: false,
       },
     },
@@ -176,15 +549,19 @@ const TOOLS = [
     type: 'function',
     function: {
       name: 'set_outfit',
-      description: '记录某角色当前穿的是哪一套 (按聊天写入, 用于保持换装连续性)',
+      description: '记录某角色当前穿的是哪一套或原文描写的服装 (按聊天写入, 用于保持换装连续性); outfit_id 与 custom_outfit 至少传一个',
       parameters: {
         type: 'object',
         properties: {
           character: { type: 'string', description: '角色 id 或名称' },
-          outfit_id: { type: 'string', description: '衣柜条目 id (来自 get_wardrobe)' },
+          outfit_id: { type: 'string', description: '可选: 衣柜条目 id (来自 get_wardrobe)' },
+          custom_outfit: {
+            type: 'string',
+            description: '可选: 当角色穿的是剧情原文描写的衣服、未从衣柜挑选时, 直接传入完整服装描述进行锁定',
+          },
           reason: { type: 'string', description: '可选: 为什么换这套 (一句话)' },
         },
-        required: ['character', 'outfit_id'],
+        required: ['character'],
         additionalProperties: false,
       },
     },
@@ -195,7 +572,7 @@ const TOOLS = [
  * 演出类工具白名单 (阶段 3): 只有这些工具才登记进动作登记表.
  * nothing 与只读查询类工具 (get_story_context 等) 均不登记; speak 未启用, 留作后续接入.
  */
-const PERFORMANCE_TOOLS = new Set(['show_image', 'play_music']);
+const PERFORMANCE_TOOLS = new Set(['show_image', 'play_music', 'speak']);
 
 interface ToolCall {
   id: string;
@@ -300,7 +677,7 @@ async function postChatWithRetry(messages: ChatMessage[], host_session: DshSessi
  */
 async function runDirectorRound(dyt_chat_id: string, base_request_id: string, messages: ChatMessage[]) {
   let session_id: string | undefined;
-  const boundChatId = dyt_chat_id.replace(/^dyt-/, '');
+  const boundChatId = dyt_chat_id.replace(/^dyt-(?:dev-)?/, '');
   resetDebugTrace();
   try {
     for (let round = 0; round < MAX_ROUNDS; round++) {
@@ -316,7 +693,8 @@ async function runDirectorRound(dyt_chat_id: string, base_request_id: string, me
         fixed_message_types: [],
         ...(session_id ? { session_id } : {}),
       };
-      const resp = await postChatWithRetry(messages, host_session, isLastRound ? undefined : TOOLS);
+      const activeTools = isLastRound ? undefined : getActiveTools();
+      const resp = await postChatWithRetry(messages, host_session, activeTools);
       session_id = resp.bridge?.session_id ?? resp.host_session?.session_id ?? session_id;
 
       const choice = resp.choices?.[0]?.message;
@@ -328,22 +706,23 @@ async function runDirectorRound(dyt_chat_id: string, base_request_id: string, me
         messages.push(choice);
         for (const call of choice.tool_calls) {
           beacon(`tool ${base_request_id} ${call.function.name}`);
-          // 先真实执行 (查询类 await 取资料 / 演出类假执行), 再把结果回填; 任何情况都不写死 {ok:true}
-          const content = await executeToolCall(call, base_request_id, boundChatId);
-          messages.push({ role: 'tool', tool_call_id: call.id, content });
-          // 仅演出类工具登记动作 (查询类/ nothing 不登记)
+          const actionKey = `${dyt_chat_id}:${base_request_id}:${call.function.name}`;
+          // 仅演出类工具登记动作 (查询类/ nothing 不登记); 提前登记以便异步出图回调核对是否已被重 roll 作废
           if (PERFORMANCE_TOOLS.has(call.function.name)) {
-            const [floorStr, ...rest] = base_request_id.split('-');
+            const [floorStr, swipeStr] = base_request_id.split('-');
             recordAction({
-              key: `${dyt_chat_id}:${base_request_id}`,
-              // 存裸 chat_id (不带 dyt- 前缀), 与入队绑定/作废事件里的裸 chat_id 一致
-              chat_id: dyt_chat_id.replace(/^dyt-/, ''),
+              key: actionKey,
+              // 存裸 chat_id (不带 dyt-/dyt-dev- 前缀), 与入队绑定/作废事件里的裸 chat_id 一致
+              chat_id: dyt_chat_id.replace(/^dyt-(?:dev-)?/, ''),
               floor: Number(floorStr),
-              swipe: Number(rest.join('-')) || 0,
+              swipe: Number(swipeStr) || 0,
               tool: call.function.name,
               args: call.function.arguments,
             });
           }
+          // 先真实执行 (查询类 await 取资料 / show_image 异步提交后台出图并立即回填)
+          const content = await executeToolCall(call, base_request_id, boundChatId, actionKey);
+          messages.push({ role: 'tool', tool_call_id: call.id, content });
         }
         continue;
       }
@@ -364,21 +743,1499 @@ async function runDirectorRound(dyt_chat_id: string, base_request_id: string, me
   }
 }
 
-/** 阶段 1 假执行: 只打印与提示; show_image/play_music 弹 toast, nothing 保持安静 */
-function executeTool(call: ToolCall, base_request_id: string) {
-  console.info(`${TAG}导演调用 ${call.function.name}(${call.function.arguments})`);
+const DYT_STYLE_ID = 'dyt-story-ui-style';
+
+/** 复用「杠杠の生图机」优雅无边框内联插图 UI 规范，无缝融入 SillyTavern 主题 */
+function ensureDirectorStyles(doc: Document) {
+  if (doc.getElementById(DYT_STYLE_ID)) return;
+  const style = doc.createElement('style');
+  style.id = DYT_STYLE_ID;
+  style.textContent = `
+@keyframes dyt-spin { to { transform: rotate(360deg); } }
+.dyt-image-card {
+  display: block;
+  margin: 0.75em 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  touch-action: manipulation;
+}
+.dyt-loading-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5em;
+  color: var(--SmartThemeBodyColor, inherit);
+  font-size: 0.88em;
+  opacity: 0.72;
+}
+.dyt-spinner {
+  width: 0.9em;
+  height: 0.9em;
+  flex: 0 0 auto;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: dyt-spin 0.8s linear infinite;
+}
+.dyt-failed-row {
+  color: var(--SmartThemeQuoteColor, #d66);
+  font-size: 0.88em;
+  opacity: 0.85;
+}
+.dyt-media {
+  position: relative;
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto;
+}
+.dyt-inline-img {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  max-height: 70vh;
+  margin: 0 auto;
+  border-radius: 0.35em;
+  object-fit: contain;
+  cursor: zoom-in;
+}
+.dyt-nav-overlay {
+  position: absolute;
+  z-index: 2;
+  top: 50%;
+  left: 0;
+  right: 0;
+  display: flex;
+  box-sizing: border-box;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 0.45rem;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.dyt-nav-btn {
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgb(0 0 0 / 42%);
+  color: #fff;
+  cursor: pointer;
+  font-size: 1.15rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+  transition: background 0.15s ease;
+}
+.dyt-nav-btn:hover, .dyt-nav-btn:focus-visible { background: rgb(0 0 0 / 68%); }
+.dyt-actions {
+  position: absolute;
+  z-index: 2;
+  right: 0.45rem;
+  bottom: 0.45rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.22rem 0.32rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--SmartThemeBlurTintColor, #171717) 78%, transparent);
+  backdrop-filter: blur(6px);
+  color: #fff;
+  font-size: 0.78rem;
+}
+.dyt-count {
+  padding: 0 0.35rem;
+  color: rgba(255, 255, 255, 0.88);
+  white-space: nowrap;
+  user-select: none;
+}
+.dyt-act-btn {
+  width: 1.75rem;
+  height: 1.75rem;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgb(255 255 255 / 14%);
+  color: #fff;
+  cursor: pointer;
+  font-size: 0.88rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+.dyt-act-btn:hover { background: rgb(255 255 255 / 28%); }
+.dyt-act-btn--confirm,
+.dyt-act-btn--confirm:hover {
+  background: rgb(214 92 80 / 62%);
+  color: #fff;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 28%);
+}
+.dyt-caption {
+  max-width: 42rem;
+  margin: 0.45em auto 0;
+  color: var(--SmartThemeEmColor, #aaa);
+  font-size: 0.86em;
+  line-height: 1.45;
+  text-align: center;
+}
+.dyt-voice-pill {
+  margin-top: 0.55em;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4em;
+  padding: 0.22em 0.72em;
+  border-radius: 999px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255,255,255,0.16));
+  background: color-mix(in srgb, var(--SmartThemeBlurTintColor, #171717) 55%, transparent);
+  color: var(--SmartThemeBodyColor, inherit);
+  font-size: 0.82em;
+  opacity: 0.85;
+  cursor: pointer;
+  max-width: 100%;
+  line-height: 1.2;
+  box-sizing: border-box;
+  text-align: left;
+  font-family: inherit;
+  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+.dyt-voice-pill:hover { opacity: 1; border-color: var(--SmartThemeQuoteColor, #8ab4f8); }
+.dyt-voice-pill--playing {
+  opacity: 1;
+  border-color: var(--SmartThemeQuoteColor, #8ab4f8);
+  background: color-mix(in srgb, var(--SmartThemeBlurTintColor, #171717) 72%, transparent);
+}
+.dyt-voice-overlay {
+  position: absolute;
+  z-index: 2;
+  left: 0.45rem;
+  bottom: 0.45rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.36rem;
+  max-width: calc(100% - 8.2rem);
+  padding: 0.22rem 0.62rem 0.22rem 0.34rem;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: color-mix(in srgb, var(--SmartThemeBlurTintColor, #171717) 78%, transparent);
+  backdrop-filter: blur(6px);
+  color: #fff;
+  font-size: 0.78rem;
+  line-height: 1.2;
+  cursor: pointer;
+  box-sizing: border-box;
+  text-align: left;
+  font-family: inherit;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.dyt-voice-overlay:hover {
+  background: color-mix(in srgb, var(--SmartThemeBlurTintColor, #171717) 88%, transparent);
+  border-color: rgba(255, 255, 255, 0.34);
+}
+.dyt-voice-overlay--playing {
+  border-color: var(--SmartThemeQuoteColor, #8ab4f8);
+  background: color-mix(in srgb, var(--SmartThemeBlurTintColor, #171717) 64%, transparent);
+}
+.dyt-voice-icon {
+  width: 1.45rem;
+  height: 1.45rem;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.16);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.72rem;
+  line-height: 1;
+}
+.dyt-voice-overlay--playing .dyt-voice-icon,
+.dyt-voice-pill--playing .dyt-voice-icon {
+  background: color-mix(in srgb, var(--SmartThemeQuoteColor, #8ab4f8) 45%, transparent);
+}
+.dyt-voice-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.dyt-voice-text b { font-weight: 700; }
+@media (max-width: 520px) {
+  .dyt-voice-overlay {
+    max-width: calc(100% - 7.2rem);
+    font-size: 0.74rem;
+  }
+}
+`;
+  doc.head.appendChild(style);
+}
+
+/** 在楼层 .mes_text 底部插入/替换导演台图片卡片 (纯 DOM 呈现, 复刻生图机无边框优雅风格) */
+function upsertDirectorImageCard(floor: number, html: string, actionKey?: string) {
+  try {
+    const doc = window.parent?.document;
+    if (!doc) return;
+    ensureDirectorStyles(doc);
+    const mesText = doc.querySelector(`#chat .mes[mesid="${floor}"] .mes_text`);
+    if (!mesText) return;
+    let card = mesText.querySelector('.dyt-image-card') as HTMLElement | null;
+    if (!card) {
+      card = doc.createElement('div');
+      card.className = 'dyt-image-card';
+      mesText.appendChild(card);
+    }
+    if (actionKey) card.dataset.actionKey = actionKey;
+    card.innerHTML = html;
+  } catch (error) {
+    console.warn(`${TAG}渲染楼层图片卡片失败:`, error);
+  }
+}
+
+/** 移除楼层图片卡片; 若传入 expectedKey, 仅当卡片仍属于该旧 actionKey 时才删, 绝不误杀新 swipe 的卡片 */
+function removeDirectorImageCard(floor: number, expectedKey?: string) {
+  try {
+    const doc = window.parent?.document;
+    const card = doc?.querySelector(`#chat .mes[mesid="${floor}"] .mes_text .dyt-image-card`) as HTMLElement | null;
+    if (!card) return;
+    if (expectedKey && card.dataset.actionKey && card.dataset.actionKey !== expectedKey) return;
+    card.remove();
+  } catch {
+    /* ignore */
+  }
+}
+
+function escapeHtml(s: string): string {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function isActionStillValid(actionKey: string, boundChatId: string): boolean {
+  if (!chatBoundOk(boundChatId)) return false;
+  const entry = actionLog.actions.find(a => a.key === actionKey);
+  return !entry || entry.status === 'submitted';
+}
+
+/** 阶段 2 真出图: 多机位并发提交给 5500 本地代理 (默认 3 机位), 先出先看 + 自动视觉裁判定稿 + 存酒馆图库 + 刷新恢复 */
+interface MultiCameraShot {
+  camId: string;
+  camName: string;
+  imageUrl: string;
+  galleryUrl?: string;
+  filename: string;
+  refsText: string;
+  sec: string;
+}
+
+interface PersistedFloorShot {
+  floor: number;
+  swipe: number;
+  subject: string;
+  activeIdx: number;
+  judgeReason?: string;
+  shots: MultiCameraShot[];
+  updatedAt: number;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+/** 跨端媒体地址归一: /out/ 一律走当前端 LOCAL_SVC_ORIGIN (手机局域网不再裂图); /user/images/ 原样; 其余合法 http(s) 原样 */
+function resolveDirectorMediaUrl(rawUrl: string): string {
+  const raw = String(rawUrl ?? '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('/user/images/')) return raw;
+  try {
+    const url = new URL(raw, LOCAL_SVC_ORIGIN);
+    if (url.pathname.startsWith('/out/')) return `${LOCAL_SVC_ORIGIN}${url.pathname}`;
+    if (/^https?:\/\//i.test(raw)) return raw;
+    return '';
+  } catch {
+    return /^https?:\/\//i.test(raw) ? raw : '';
+  }
+}
+
+/** 复用生图机成熟协议: 把定稿图 POST /api/images/upload 永久存进酒馆图库，返回 /user/images/... 相对路径 */
+async function uploadShotToTavernGallery(shot: MultiCameraShot): Promise<string> {
+  if (shot.galleryUrl) return shot.galleryUrl;
+  try {
+    const parentWin = window.parent as any;
+    const headers = parentWin?.SillyTavern?.getRequestHeaders?.() ?? (SillyTavern as any)?.getRequestHeaders?.();
+    if (!headers) return '';
+    const imageUrl = resolveDirectorMediaUrl(shot.imageUrl);
+    if (!imageUrl) return '';
+    const imgResp = await fetch(imageUrl);
+    if (!imgResp.ok) return '';
+    const blob = await imgResp.blob();
+    const base64 = bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
+    const format = blob.type.includes('jpeg') ? 'jpg' : blob.type.includes('webp') ? 'webp' : 'png';
+    const fname = (shot.filename || `director-${Date.now()}.${format}`).replace(/[^A-Za-z0-9._-]/g, '_');
+    const upResp = await (parentWin?.fetch ?? fetch)('/api/images/upload', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image: base64, format, ch_name: GALLERY_FOLDER_NAME, filename: fname }),
+    });
+    if (!upResp.ok) return '';
+    const data = (await upResp.json().catch(() => ({}))) as any;
+    const rawPath = String(data?.path ?? '').trim();
+    if (!rawPath) return '';
+    const relUrl = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+    shot.galleryUrl = relUrl;
+    beacon(`gallery_ok ${fname} -> ${relUrl}`);
+    return relUrl;
+  } catch (error) {
+    console.warn(`${TAG}上传酒馆图库跳过 (降级本地 URL):`, error);
+    return '';
+  }
+}
+
+function savePersistedFloorShot(boundChatId: string, entry: PersistedFloorShot) {
+  try {
+    const cur = readChatScopedVar<Record<string, PersistedFloorShot>>(CHAT_SHOTS_INDEX_KEY, boundChatId) ?? {};
+    const next: Record<string, PersistedFloorShot> = { ...(cur && typeof cur === 'object' ? cur : {}) };
+    next[`${entry.floor}:${entry.swipe}`] = entry;
+    // 只保留最近 80 幕防变量膨胀
+    const keys = Object.keys(next);
+    if (keys.length > 80) {
+      keys
+        .sort((a, b) => (next[a]?.updatedAt ?? 0) - (next[b]?.updatedAt ?? 0))
+        .slice(0, keys.length - 80)
+        .forEach(k => delete next[k]);
+    }
+    writeChatScopedVar(CHAT_SHOTS_INDEX_KEY, boundChatId, next);
+    notifyWorkbench();
+  } catch (error) {
+    console.warn(`${TAG}保存楼层剧照索引失败:`, error);
+  }
+}
+
+function deletePersistedFloorShot(chatId: string, floor: number) {
+  try {
+    const cur = readChatScopedVar<Record<string, PersistedFloorShot>>(CHAT_SHOTS_INDEX_KEY, chatId);
+    if (!cur || typeof cur !== 'object') return;
+    let changed = false;
+    const next: Record<string, PersistedFloorShot> = { ...cur };
+    for (const k of Object.keys(next)) {
+      if (k.startsWith(`${floor}:`)) {
+        delete next[k];
+        changed = true;
+      }
+    }
+    if (changed) writeChatScopedVar(CHAT_SHOTS_INDEX_KEY, chatId, next);
+    if (changed) notifyWorkbench();
+  } catch {
+    /* ignore */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 楼层语音 (TTS) 持久化 + 叠图显示 + 统一播放控制
+// ---------------------------------------------------------------------------
+
+interface PersistedFloorVoice {
+  floor: number;
+  swipe: number;
+  character: string;
+  line: string;
+  /** 优先存相对路径 /out/director/tts/...，兼容 127.0.0.1 与手机 192.168.x.x */
+  audioPath: string;
+  updatedAt: number;
+}
+
+/** 把 5500 语音 URL 归一化为相对路径 (跨端兼容); 非 /out/director/tts/ 的合法 http(s) URL 原样保留 */
+function toRelativeVoicePath(rawUrl: string): string {
+  const raw = String(rawUrl ?? '').trim();
+  if (!raw) return '';
+  try {
+    const url = new URL(raw, LOCAL_SVC_ORIGIN);
+    if (url.pathname.startsWith('/out/director/tts/')) return url.pathname;
+    if (/^https?:\/\//i.test(raw)) return raw;
+    if (raw.startsWith('/')) return raw;
+    return '';
+  } catch {
+    return /^https?:\/\//i.test(raw) || raw.startsWith('/') ? raw : '';
+  }
+}
+
+/** 按当前端 LOCAL_SVC_ORIGIN 还原语音播放地址 (电脑 127.0.0.1 / 手机局域网 192.168.x.x) */
+function resolveVoicePlayUrl(audioPath: string): string {
+  const p = String(audioPath ?? '').trim();
+  if (!p) return '';
+  if (p.startsWith('/')) return `${LOCAL_SVC_ORIGIN}${p}`;
+  if (/^https?:\/\//i.test(p)) return p;
+  return '';
+}
+
+function savePersistedFloorVoice(boundChatId: string, entry: PersistedFloorVoice) {
+  try {
+    if (!entry.audioPath) return;
+    const cur = readChatScopedVar<Record<string, PersistedFloorVoice>>(CHAT_VOICES_INDEX_KEY, boundChatId) ?? {};
+    const next: Record<string, PersistedFloorVoice> = { ...(cur && typeof cur === 'object' ? cur : {}) };
+    next[`${entry.floor}:${entry.swipe}`] = entry;
+    // 只保留最近 80 条防变量膨胀
+    const keys = Object.keys(next);
+    if (keys.length > 80) {
+      keys
+        .sort((a, b) => (next[a]?.updatedAt ?? 0) - (next[b]?.updatedAt ?? 0))
+        .slice(0, keys.length - 80)
+        .forEach(k => delete next[k]);
+    }
+    writeChatScopedVar(CHAT_VOICES_INDEX_KEY, boundChatId, next);
+    notifyWorkbench();
+  } catch (error) {
+    console.warn(`${TAG}保存楼层语音索引失败:`, error);
+  }
+}
+
+function deletePersistedFloorVoice(chatId: string, floor: number) {
+  try {
+    const cur = readChatScopedVar<Record<string, PersistedFloorVoice>>(CHAT_VOICES_INDEX_KEY, chatId);
+    if (!cur || typeof cur !== 'object') return;
+    let changed = false;
+    const next: Record<string, PersistedFloorVoice> = { ...cur };
+    for (const k of Object.keys(next)) {
+      if (k.startsWith(`${floor}:`)) {
+        delete next[k];
+        changed = true;
+      }
+    }
+    if (changed) writeChatScopedVar(CHAT_VOICES_INDEX_KEY, chatId, next);
+  } catch {
+    /* ignore */
+  }
+}
+
+interface FloorVoiceEntry {
+  actionKey: string;
+  character: string;
+  line: string;
+  audioPath: string;
+}
+
+/** 内存缓存: 当前聊天各楼层语音 (解决 speak 1~2s 与 show_image 60~90s 先后到达的时序协同) */
+const floorVoiceMap = new Map<number, FloorVoiceEntry>();
+
+interface ActiveVoicePlayback {
+  audio: HTMLAudioElement;
+  el: HTMLElement;
+  url: string;
+  playingClass: string;
+}
+
+let activeVoicePlayback: ActiveVoicePlayback | null = null;
+const VOICE_ICON_PLAY = '▶';
+const VOICE_ICON_PAUSE = '❚❚';
+
+function setVoiceButtonPlaying(el: HTMLElement, playingClass: string, playing: boolean) {
+  try {
+    if (playing) el.classList.add(playingClass);
+    else el.classList.remove(playingClass);
+    const icon = el.querySelector('.dyt-voice-icon, .dyt-wb__voice-icon');
+    if (icon) icon.textContent = playing ? VOICE_ICON_PAUSE : VOICE_ICON_PLAY;
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 同步楼层内所有语音胶囊 (叠层/药丸) 的播放态, 并与工作台共享同一 activeVoicePlayback */
+function syncFloorVoicePlayingState() {
+  try {
+    const doc = window.parent?.document;
+    if (!doc) return;
+    const activeUrl = activeVoicePlayback ? activeVoicePlayback.url : '';
+    doc.querySelectorAll('#chat .mes_text .dyt-voice-overlay, #chat .mes_text .dyt-voice-pill').forEach(node => {
+      const el = node as HTMLElement;
+      const playingClass = el.classList.contains('dyt-voice-pill') ? 'dyt-voice-pill--playing' : 'dyt-voice-overlay--playing';
+      setVoiceButtonPlaying(el, playingClass, !!activeUrl && el.dataset.voiceUrl === activeUrl);
+    });
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 语音播放态变化后: 同步楼层胶囊, 仅触发工作台语音就地更新 (不重建面板, 图片舞台 0 闪烁) */
+function afterVoicePlaybackChanged() {
+  syncFloorVoicePlayingState();
+  notifyWorkbenchVoice();
+}
+
+/** 停掉当前正在播的语音并复原其按钮状态 (独立 Audio, 不影响酒馆 BGM 通道) */
+function stopActiveVoicePlayback() {
+  const cur = activeVoicePlayback;
+  if (!cur) return;
+  activeVoicePlayback = null;
+  try {
+    cur.audio.pause();
+  } catch {
+    /* ignore */
+  }
+  setVoiceButtonPlaying(cur.el, cur.playingClass, false);
+  afterVoicePlaybackChanged();
+}
+
+/** 统一切换单条语音播放/暂停: 点同一条切暂停, 点别的先停旧的再播新的; 直接叠在 BGM 上混音不打断 BGM */
+function toggleDirectorVoiceAudio(audioUrl: string, btnEl: HTMLElement, playingClass: string) {
+  if (!audioUrl) return;
+  try {
+    const sameItem =
+      !!activeVoicePlayback && (activeVoicePlayback.el === btnEl || activeVoicePlayback.url === audioUrl);
+    if (sameItem && activeVoicePlayback && !activeVoicePlayback.audio.paused) {
+      const cur = activeVoicePlayback;
+      activeVoicePlayback = null;
+      try {
+        cur.audio.pause();
+      } catch {
+        /* ignore */
+      }
+      setVoiceButtonPlaying(cur.el, cur.playingClass, false);
+      afterVoicePlaybackChanged();
+      return;
+    }
+    stopActiveVoicePlayback();
+    const audio = new Audio(audioUrl);
+    audio.volume = 0.9;
+    const playback: ActiveVoicePlayback = { audio, el: btnEl, url: audioUrl, playingClass };
+    activeVoicePlayback = playback;
+    setVoiceButtonPlaying(btnEl, playingClass, true);
+    const reset = () => {
+      if (activeVoicePlayback !== playback) return;
+      activeVoicePlayback = null;
+      setVoiceButtonPlaying(playback.el, playback.playingClass, false);
+      afterVoicePlaybackChanged();
+    };
+    audio.addEventListener('ended', reset);
+    audio.addEventListener('pause', reset);
+    audio.addEventListener('error', reset);
+    void audio.play().catch(reset);
+    afterVoicePlaybackChanged();
+  } catch (error) {
+    console.warn(`${TAG}语音播放失败:`, error);
+  }
+}
+
+/** 把本楼语音胶囊叠到图片卡片 .dyt-media 左下角 (与右下角 .dyt-actions 同材质, 不遮挡) */
+function mountVoiceOverlayIntoCard(card: HTMLElement, floor: number) {
+  try {
+    const doc = window.parent?.document;
+    if (!doc) return;
+    const media = card.querySelector('.dyt-media') as HTMLElement | null;
+    if (!media) return;
+    const v = floorVoiceMap.get(floor);
+    const playUrl = v ? resolveVoicePlayUrl(v.audioPath) : '';
+    if (!v || !playUrl) {
+      media.querySelector('.dyt-voice-overlay')?.remove();
+      return;
+    }
+    ensureDirectorStyles(doc);
+    media.querySelector('.dyt-voice-overlay')?.remove();
+    const btn = doc.createElement('button');
+    btn.setAttribute('type', 'button');
+    btn.className = 'dyt-voice-overlay';
+    btn.dataset.actionKey = v.actionKey;
+    btn.dataset.voiceUrl = playUrl;
+    btn.title = `点击播放/暂停：${v.character}「${v.line}」`;
+    btn.innerHTML =
+      `<span class="dyt-voice-icon" aria-hidden="true">${VOICE_ICON_PLAY}</span>` +
+      `<span class="dyt-voice-text"><b>${escapeHtml(v.character)}</b>「${escapeHtml(v.line)}」</span>`;
+    btn.addEventListener('click', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleDirectorVoiceAudio(resolveVoicePlayUrl(v.audioPath), btn, 'dyt-voice-overlay--playing');
+    });
+    media.appendChild(btn);
+    // 若同一句语音正在播放 (如纯文字药丸正在播时图片到位): 让新叠层按钮接管播放态, 点它即可暂停
+    if (activeVoicePlayback && activeVoicePlayback.url === playUrl && !activeVoicePlayback.audio.paused) {
+      activeVoicePlayback.el = btn;
+      activeVoicePlayback.playingClass = 'dyt-voice-overlay--playing';
+      setVoiceButtonPlaying(btn, 'dyt-voice-overlay--playing', true);
+    }
+    // 同楼层已挂左下角叠层, 移除 .mes_text 底部可能已存在的独立 .dyt-voice-pill (避免重复两份)
+    doc.querySelectorAll(`#chat .mes[mesid="${floor}"] .mes_text .dyt-voice-pill`).forEach(el => el.remove());
+  } catch (error) {
+    console.warn(`${TAG}挂载语音叠层失败:`, error);
+  }
+}
+
+function renderMultiShotCard(
+  floor: number,
+  actionKey: string,
+  subject: string,
+  shots: MultiCameraShot[],
+  totalCams: number,
+  doneCount: number,
+  activeIdxRef: { idx: number; userPicked?: boolean; judgeReason?: string },
+  persistCtx?: { chatId: string; swipe: number },
+) {
+  if (!shots.length) return;
+  const idx = Math.max(0, Math.min(activeIdxRef.idx, shots.length - 1));
+  activeIdxRef.idx = idx;
+  const cur = shots[idx];
+  const displayUrl = resolveDirectorMediaUrl(cur.galleryUrl || cur.imageUrl);
+  const safeUrl = /^(https?:\/\/|\/user\/images\/)/i.test(displayUrl) ? escapeHtml(displayUrl) : '';
+  if (!safeUrl) return;
+
+  const isShooting = doneCount < totalCams;
+  const tooltip = [
+    cur.camName ? `机位：${cur.camName}` : '',
+    activeIdxRef.judgeReason ? `精选理由：${activeIdxRef.judgeReason}` : '',
+    cur.sec ? `耗时：${cur.sec}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  const navOverlayHtml =
+    shots.length > 1
+      ? `<div class="dyt-nav-overlay">` +
+        `<button type="button" class="dyt-nav-btn" data-dyt-nav="prev" aria-label="上一机位" title="上一机位">‹</button>` +
+        `<button type="button" class="dyt-nav-btn" data-dyt-nav="next" aria-label="下一机位" title="下一机位">›</button>` +
+        `</div>`
+      : '';
+
+  const countLabel = isShooting ? `${idx + 1}/${shots.length}…` : `${idx + 1}/${shots.length}`;
+  const actionsHtml =
+    `<div class="dyt-actions" title="${escapeHtml(tooltip)}">` +
+    (shots.length > 1 || isShooting ? `<span class="dyt-count">${escapeHtml(countLabel)}</span>` : '') +
+    `<a class="dyt-act-btn" href="${safeUrl}" target="_blank" rel="noopener" title="查看原图">⤢</a>` +
+    `<button type="button" class="dyt-act-btn" data-dyt-remove="1" title="移除此图">×</button>` +
+    `</div>`;
+
+  const captionHtml = subject ? `<div class="dyt-caption">${escapeHtml(subject)}</div>` : '';
+
+  upsertDirectorImageCard(
+    floor,
+    `<div class="dyt-media">` +
+      `<a href="${safeUrl}" target="_blank" rel="noopener" title="${escapeHtml(tooltip || '查看原图')}">` +
+      `<img class="dyt-inline-img" src="${safeUrl}" alt="${escapeHtml(subject)}" />` +
+      `</a>` +
+      `${navOverlayHtml}` +
+      `${actionsHtml}` +
+      `</div>` +
+      `${captionHtml}`,
+    actionKey,
+  );
+
+  // 绑定左右切换与移除事件 (用户手动切换后标记 userPicked 并同步定稿入库)
+  try {
+    const doc = window.parent?.document;
+    const card = doc?.querySelector(`#chat .mes[mesid="${floor}"] .mes_text .dyt-image-card`) as HTMLElement | null;
+    if (!card) return;
+    // 每次渲染 (首次 / 出图更新 / 切机位 / 页面刷新恢复) 后都把本楼语音叠回图片左下角
+    mountVoiceOverlayIntoCard(card, floor);
+    if (card.dataset.actionKey !== actionKey) return;
+    const persistFloorShot = () => {
+      if (!persistCtx) return;
+      savePersistedFloorShot(persistCtx.chatId, {
+        floor,
+        swipe: persistCtx.swipe,
+        subject,
+        activeIdx: activeIdxRef.idx,
+        judgeReason: activeIdxRef.judgeReason,
+        shots,
+        updatedAt: Date.now(),
+      });
+    };
+    const onSwitch = (delta: number) => (e: Event) => {
+      e.preventDefault();
+      e.stopPropagation();
+      activeIdxRef.userPicked = true;
+      activeIdxRef.idx = (activeIdxRef.idx + delta + shots.length) % shots.length;
+      renderMultiShotCard(floor, actionKey, subject, shots, totalCams, doneCount, activeIdxRef, persistCtx);
+      if (persistCtx) {
+        // 立即同步持久化 activeIdx 并通知工作台, 不再等工作台/图库上传
+        persistFloorShot();
+        notifyWorkbench();
+        const picked = shots[activeIdxRef.idx];
+        if (picked) {
+          void uploadShotToTavernGallery(picked).then(() => {
+            persistFloorShot();
+            notifyWorkbench();
+          });
+        }
+      }
+    };
+    card.querySelector('[data-dyt-nav="prev"]')?.addEventListener('click', onSwitch(-1));
+    card.querySelector('[data-dyt-nav="next"]')?.addEventListener('click', onSwitch(1));
+
+    // 两段式防误触撤图: 首次点击进入 3 秒确认态, 再点一次才真正撤图
+    const removeBtn = card.querySelector('[data-dyt-remove="1"]') as HTMLElement | null;
+    if (removeBtn) {
+      let removeArmed = false;
+      let removeArmTimer: number | null = null;
+      const clearRemoveArm = () => {
+        removeArmed = false;
+        if (removeArmTimer !== null) {
+          window.clearTimeout(removeArmTimer);
+          removeArmTimer = null;
+        }
+      };
+      const resetRemoveBtn = () => {
+        clearRemoveArm();
+        if (removeBtn.isConnected) {
+          removeBtn.textContent = '×';
+          removeBtn.classList.remove('dyt-act-btn--confirm');
+          removeBtn.title = '移除此图';
+        }
+      };
+      removeBtn.addEventListener('click', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!removeArmed) {
+          removeArmed = true;
+          removeBtn.textContent = '✓';
+          removeBtn.classList.add('dyt-act-btn--confirm');
+          removeBtn.title = '再点一次确认移除此图';
+          removeArmTimer = window.setTimeout(resetRemoveBtn, 3000);
+          return;
+        }
+        clearRemoveArm();
+        removeDirectorImageCard(floor, actionKey);
+        if (persistCtx) deletePersistedFloorShot(persistCtx.chatId, floor);
+        // 撤图后语音不丢: 若本楼有语音, 自动退回成楼层底部的 .dyt-voice-pill
+        const cachedVoice = floorVoiceMap.get(floor);
+        if (cachedVoice) {
+          upsertDirectorVoicePill(floor, cachedVoice.actionKey, cachedVoice.character, cachedVoice.line, cachedVoice.audioPath);
+        }
+        notifyWorkbench();
+      });
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 刷新页面或切换聊天时, 自动按当前楼层与 swipe_id 恢复历史剧照卡片 + 楼层语音 (绝不修改聊天原文) */
+function restoreFloorShotsForCurrentChat() {
+  try {
+    const chatId = SillyTavern.getCurrentChatId();
+    if (!chatId) return;
+
+    // 1) 先恢复本聊天楼层语音索引 → 内存缓存 (供剧照渲染时自动叠图 + 纯文字楼兜底药丸)
+    floorVoiceMap.clear();
+    const voiceIndex = readChatScopedVar<Record<string, PersistedFloorVoice>>(CHAT_VOICES_INDEX_KEY, chatId);
+    if (voiceIndex && typeof voiceIndex === 'object') {
+      for (const entry of Object.values(voiceIndex)) {
+        if (!entry || typeof entry !== 'object') continue;
+        const msg = getChatMessages(entry.floor, { include_swipes: true })[0];
+        if (!msg) continue;
+        const liveSwipe = msg.swipe_id ?? 0;
+        if (liveSwipe !== entry.swipe) continue;
+        floorVoiceMap.set(entry.floor, {
+          actionKey: `restored:${chatId}:${entry.floor}:${entry.swipe}`,
+          character: String(entry.character ?? ''),
+          line: String(entry.line ?? ''),
+          audioPath: String(entry.audioPath ?? ''),
+        });
+      }
+    }
+
+    // 2) 恢复本聊天剧照 (renderMultiShotCard 内部会自动调用 mountVoiceOverlayIntoCard 把语音叠进图片左下角)
+    let restored = 0;
+    const index = readChatScopedVar<Record<string, PersistedFloorShot>>(CHAT_SHOTS_INDEX_KEY, chatId);
+    if (index && typeof index === 'object') {
+      for (const entry of Object.values(index)) {
+        if (!entry || !Array.isArray(entry.shots) || !entry.shots.length) continue;
+        const msg = getChatMessages(entry.floor, { include_swipes: true })[0];
+        if (!msg) continue;
+        const liveSwipe = msg.swipe_id ?? 0;
+        if (liveSwipe !== entry.swipe) continue;
+        const actionKey = `restored:${chatId}:${entry.floor}:${entry.swipe}`;
+        const existingCard = window.parent?.document?.querySelector(
+          `#chat .mes[mesid="${entry.floor}"] .mes_text .dyt-image-card`,
+        ) as HTMLElement | null;
+        if (existingCard && existingCard.dataset.actionKey === actionKey) continue;
+        const activeIdxRef = { idx: entry.activeIdx || 0, userPicked: true, judgeReason: entry.judgeReason };
+        renderMultiShotCard(
+          entry.floor,
+          actionKey,
+          entry.subject,
+          entry.shots,
+          entry.shots.length,
+          entry.shots.length,
+          activeIdxRef,
+          { chatId, swipe: entry.swipe },
+        );
+        restored++;
+      }
+    }
+    if (restored > 0) {
+      beacon(`restored ${restored}`);
+      console.info(`${TAG}已恢复本聊天 ${restored} 幕历史剧照`);
+    }
+
+    // 3) 有语音但没有 .dyt-media (纯文字楼) → 自动恢复 .dyt-voice-pill 到 .mes_text 底部
+    const doc = window.parent?.document;
+    if (!doc) return;
+    let restoredVoices = 0;
+    for (const [floor, v] of floorVoiceMap) {
+      const mesText = doc.querySelector(`#chat .mes[mesid="${floor}"] .mes_text`) as HTMLElement | null;
+      if (!mesText) continue;
+      const card = mesText.querySelector('.dyt-image-card') as HTMLElement | null;
+      if (card?.querySelector('.dyt-media')) {
+        if (!card.querySelector('.dyt-media .dyt-voice-overlay')) mountVoiceOverlayIntoCard(card, floor);
+        continue;
+      }
+      if (mesText.querySelector('.dyt-voice-pill')) continue;
+      const playUrl = resolveVoicePlayUrl(v.audioPath);
+      if (!playUrl) continue;
+      upsertDirectorVoicePill(floor, v.actionKey, v.character, v.line, v.audioPath);
+      restoredVoices++;
+    }
+    if (restoredVoices > 0) {
+      beacon(`restored_voice ${restoredVoices}`);
+      console.info(`${TAG}已恢复本聊天 ${restoredVoices} 条楼层语音`);
+    }
+  } catch (error) {
+    console.warn(`${TAG}恢复历史剧照/语音跳过:`, error);
+  } finally {
+    notifyWorkbench();
+  }
+}
+
+function triggerRealImageGeneration(
+  args: { subject?: string; camera_type?: string; camera?: string; prompt?: string; pose_id?: string; characters?: string[]; outfit_ids?: string[]; style?: string; use_prev_image?: boolean },
+  base_request_id: string,
+  boundChatId: string,
+  actionKey: string,
+) {
+  const [floorStr, swipeStr] = base_request_id.split('-');
+  const floor = Number(floorStr) || 0;
+  const swipe = Number(swipeStr) || 0;
+  const subject = String(args.subject ?? '').trim();
+  const cfg = getDirectorConfig();
+  const camCount = cfg.camera_count || 3;
+  const recentCams = readChatScopedVar<string[]>(CHAT_RECENT_CAMERAS_KEY, boundChatId) ?? [];
+  const cameras = pickMultiCameras(
+    args.camera_type,
+    String(args.camera ?? '').trim(),
+    Array.isArray(recentCams) ? recentCams : [],
+    camCount,
+  );
+  const prompt = String(args.prompt ?? '').trim();
+  const poseId = String(args.pose_id ?? '').trim();
+  const camNamesLabel = cameras.map(c => c.name).join(' / ');
+  const requestedCharacters = Array.isArray(args.characters)
+    ? args.characters.map(x => String(x ?? '').trim()).filter(Boolean)
+    : [];
+  const explicitOutfitIds = Array.isArray(args.outfit_ids)
+    ? args.outfit_ids.map(x => String(x ?? '').trim()).filter(Boolean)
+    : [];
+
+  activeShootingFloors.add(floor);
+  notifyWorkbench();
+
+  upsertDirectorImageCard(
+    floor,
+    `<div class="dyt-loading-row"><span class="dyt-spinner"></span><span>正在绘制画面…</span></div>`,
+    actionKey,
+  );
+  if (cfg.debug_toast) {
+    toastr.info(`正在拍摄 (${cameras.length} 机位): ${subject || prompt.slice(0, 30)}`, `${TAG}第 ${floor} 楼`, { timeOut: 8000 });
+  }
+
+  void (async () => {
+    try {
+      // 色卡粘性: 读取当前聊天的已定色卡作为 custom_style; 首次出图按本楼画面氛围精准匹配招牌色卡库
+      let palette = readChatScopedVar<any>(CHAT_PALETTE_KEY, boundChatId);
+      if (!palette?.custom_style) {
+        const picked = await pickPalette(
+          { reason: '首次出图自动定下首套色卡', mood: `${subject} ${prompt.slice(0, 80)}`.trim() },
+          boundChatId,
+        );
+        if (picked?.ok && picked.custom_style) {
+          palette = picked;
+        }
+      }
+      const customStyle = String(palette?.custom_style ?? '').trim();
+
+      // 上一幕参考图: 仅 use_prev_image === true 时读取本聊天最近一张有效成图
+      let prevImage = '';
+      if (args.use_prev_image === true) {
+        const last = readChatScopedVar<{ filename?: string }>(CHAT_LAST_IMAGE_KEY, boundChatId);
+        prevImage = String(last?.filename ?? '').trim();
+      }
+
+      // 服装一致性强制锁定: 读取当前聊天所有已记录角色的造型条目
+      let outfitIds = [...explicitOutfitIds];
+      let lockedOutfits: { character: string; description: string }[] = [];
+      try {
+        const vars = getVariables({ type: 'chat' }) as Record<string, any>;
+        const chatOutfits = vars?.[String(boundChatId)];
+        const records: { charKey: string; character_name?: string; outfit_id?: string; name?: string; description?: string; keywords?: string }[] =
+          chatOutfits && typeof chatOutfits === 'object'
+            ? Object.entries(chatOutfits)
+                .map(([charKey, v]: [string, any]) => ({ charKey, ...(v && typeof v === 'object' ? v : {}) }))
+                .filter(r => String(r.outfit_id ?? '').trim() || String(r.description ?? '').trim())
+            : [];
+
+        const chars = await getCharacters();
+        let selected = records;
+        if (requestedCharacters.length) {
+          const requestedIds = new Set(requestedCharacters.map(x => normalizeCharacterId(x, chars) ?? x.toLowerCase()));
+          selected = records.filter(r => {
+            const key = String(r.charKey ?? '').toLowerCase();
+            const name = String(r.character_name ?? '').toLowerCase();
+            if (requestedIds.has(key) || (name && requestedIds.has(name))) return true;
+            return requestedCharacters.some(rc => {
+              const l = rc.toLowerCase();
+              return key === l || (name && (name === l || name.includes(l) || l.includes(name)));
+            });
+          });
+        }
+        selected = selected.slice(0, 3);
+
+        if (!outfitIds.length) {
+          outfitIds = [...new Set(selected.map(r => String(r.outfit_id ?? '').trim()).filter(Boolean))].slice(0, 2);
+        }
+
+        lockedOutfits = selected
+          .map(r => {
+            const description =
+              String(r.description ?? '').trim() ||
+              [String(r.name ?? '').trim(), String(r.keywords ?? '').trim()].filter(Boolean).join('，');
+            return { character: String(r.character_name || r.charKey || '').trim(), description };
+          })
+          .filter(x => x.description)
+          .slice(0, 3);
+
+        const userProtagonistLocked = records.some(r => {
+          const key = String(r.charKey ?? '').toLowerCase();
+          const name = String(r.character_name ?? '').toLowerCase();
+          return ['ganggang', 'user', '{{user}}', '杠杠', 'gabby'].includes(key) || ['杠杠', 'gabby'].includes(name);
+        });
+        if (!userProtagonistLocked) {
+          try {
+            const bbb = (window.parent as any)?.STBaiBaiBook;
+            const snap = await bbb?.getSnapshot?.();
+            const rawOutfit = snap?.protagonist?.outfit;
+            const outfitText =
+              typeof rawOutfit === 'string'
+                ? rawOutfit.trim()
+                : rawOutfit && typeof rawOutfit === 'object'
+                  ? String(rawOutfit.description ?? rawOutfit.name ?? rawOutfit.text ?? '').trim()
+                  : '';
+            if (outfitText) {
+              lockedOutfits.push({ character: '杠杠(主角)', description: outfitText });
+            }
+          } catch {
+            /* 柏宝书不可用则跳过 */
+          }
+        }
+      } catch (error) {
+        console.warn(`${TAG}读取聊天服装锁定失败:`, error);
+      }
+
+      if (!isActionStillValid(actionKey, boundChatId)) {
+        removeDirectorImageCard(floor, actionKey);
+        return;
+      }
+
+      const shots: MultiCameraShot[] = [];
+      const activeIdxRef: { idx: number; userPicked?: boolean; judgeReason?: string } = { idx: 0 };
+      const persistCtx = { chatId: boundChatId, swipe };
+      let doneCount = 0;
+      let lastErrorMsg = '';
+      let recordedFirstMeta = false;
+
+      await Promise.all(
+        cameras.map(async (cam, idx) => {
+          try {
+            const resp = await fetch(IMAGE_GENERATE_URL, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                subject,
+                camera: cam.finalCamera,
+                prompt,
+                ...(idx === 0 && poseId ? { pose_id: poseId } : {}),
+                characters: requestedCharacters,
+                outfit_ids: outfitIds,
+                ...(lockedOutfits.length ? { locked_outfits: lockedOutfits } : {}),
+                style: args.style ?? '',
+                custom_style: customStyle,
+                ...(idx === 0 && prevImage ? { prev_image: prevImage } : {}),
+                floor,
+                swipe: swipe * 10 + idx + 1,
+              }),
+            });
+            const data = (await resp.json().catch(() => ({}))) as any;
+            doneCount++;
+
+            if (!isActionStillValid(actionKey, boundChatId)) {
+              removeDirectorImageCard(floor, actionKey);
+              return;
+            }
+            if (!resp.ok || !data?.ok || !data?.image_url) {
+              lastErrorMsg =
+                resp.status === 429
+                  ? '出图配额已耗尽 (429)'
+                  : String(data?.message ?? `出图失败 (HTTP ${resp.status})`);
+              if (shots.length) {
+                renderMultiShotCard(floor, actionKey, subject, shots, cameras.length, doneCount, activeIdxRef);
+              }
+              return;
+            }
+
+            const sec = typeof data.elapsed_ms === 'number' ? `${(data.elapsed_ms / 1000).toFixed(1)}s` : '';
+            const refsText =
+              Array.isArray(data.refs_used) && data.refs_used.length
+                ? ` · 参考: ${data.refs_used.map((r: any) => r.name || r.id).join(' + ')}`
+                : '';
+            shots.push({
+              camId: cam.id,
+              camName: cam.name,
+              imageUrl: String(data.image_url),
+              filename: String(data.filename || ''),
+              refsText,
+              sec,
+            });
+
+            if (!recordedFirstMeta && data?.filename) {
+              recordedFirstMeta = true;
+              writeChatScopedVar(CHAT_LAST_IMAGE_KEY, boundChatId, {
+                filename: String(data.filename),
+                floor,
+                swipe,
+                updated_at: Date.now(),
+              });
+              const prevRecent = readChatScopedVar<string[]>(CHAT_RECENT_CAMERAS_KEY, boundChatId);
+              const nextRecent = [...(Array.isArray(prevRecent) ? prevRecent : []), cameras[0].id].slice(-2);
+              writeChatScopedVar(CHAT_RECENT_CAMERAS_KEY, boundChatId, nextRecent);
+            }
+
+            renderMultiShotCard(floor, actionKey, subject, shots, cameras.length, doneCount, activeIdxRef, persistCtx);
+            beacon(`img_ok ${base_request_id} cam=${idx + 1}/${cameras.length} ${data.filename ?? ''}`);
+          } catch (error) {
+            doneCount++;
+            lastErrorMsg = String((error as Error)?.message ?? error).slice(0, 200);
+            console.warn(`${TAG}第 ${floor} 楼机位 ${cam.name} 异常:`, error);
+            if (shots.length && isActionStillValid(actionKey, boundChatId)) {
+              renderMultiShotCard(floor, actionKey, subject, shots, cameras.length, doneCount, activeIdxRef, persistCtx);
+            }
+          }
+        }),
+      );
+
+      if (!isActionStillValid(actionKey, boundChatId)) {
+        removeDirectorImageCard(floor, actionKey);
+        return;
+      }
+      if (!shots.length) {
+        const msg = lastErrorMsg || '3 台机位均出图失败';
+        upsertDirectorImageCard(floor, `<div class="dyt-failed-row">画面绘制失败：${escapeHtml(msg)}</div>`, actionKey);
+        toastr.error(msg, `${TAG}第 ${floor} 楼`);
+      } else {
+        // 3 机位全部出完后: 若用户未手动切过片且 >=2 张, 自动调视觉裁判淘汰手崩/穿帮选出冠军
+        if (shots.length >= 2 && !activeIdxRef.userPicked) {
+          try {
+            const jResp = await fetch(JUDGE_SHOTS_URL, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                subject,
+                filenames: shots.map(s => s.filename),
+                cam_names: shots.map(s => s.camName),
+              }),
+            });
+            const jData = (await jResp.json().catch(() => ({}))) as any;
+            if (jData?.ok && typeof jData.winner === 'number' && !activeIdxRef.userPicked) {
+              activeIdxRef.idx = Math.max(0, Math.min(jData.winner, shots.length - 1));
+              activeIdxRef.judgeReason = String(jData.reason || '综合画质最佳');
+              beacon(`judge_ok ${base_request_id} winner=${activeIdxRef.idx + 1}/${shots.length}`);
+            }
+          } catch {
+            /* 裁判失败不影响展示 */
+          }
+        }
+        // 自动将冠军机位上传酒馆图库并写入持久化索引 (刷新/重进自动恢复)
+        const champion = shots[activeIdxRef.idx] ?? shots[0];
+        if (champion) {
+          await uploadShotToTavernGallery(champion);
+        }
+        if (isActionStillValid(actionKey, boundChatId)) {
+          renderMultiShotCard(floor, actionKey, subject, shots, cameras.length, doneCount, activeIdxRef, persistCtx);
+          savePersistedFloorShot(boundChatId, {
+            floor,
+            swipe,
+            subject,
+            activeIdx: activeIdxRef.idx,
+            judgeReason: activeIdxRef.judgeReason,
+            shots,
+            updatedAt: Date.now(),
+          });
+          if (cfg.debug_toast) {
+            toastr.success(
+              `拍摄定稿 (${shots.length} 机位，已自动精选 #${activeIdxRef.idx + 1})`,
+              `${TAG}第 ${floor} 楼`,
+              { timeOut: 8000 },
+            );
+          }
+        }
+      }
+    } catch (error) {
+      if (!isActionStillValid(actionKey, boundChatId)) {
+        removeDirectorImageCard(floor, actionKey);
+        return;
+      }
+      const msg = String((error as Error)?.message ?? error).slice(0, 200);
+      console.error(`${TAG}第 ${floor} 楼出图请求异常:`, error);
+      upsertDirectorImageCard(floor, `<div class="dyt-failed-row">画面绘制异常：${escapeHtml(msg)}</div>`, actionKey);
+      toastr.error(msg, `${TAG}第 ${floor} 楼`);
+    } finally {
+      activeShootingFloors.delete(floor);
+      notifyWorkbench();
+    }
+  })();
+}
+
+/** 当前聊天正在播放的 BGM 键与曲目信息 (同场景防抖, 避免连楼打断同一首曲子) */
+let currentBgmState: { chatId: string; key: string; title: string; artist: string } | null = null;
+/** GD音乐台(music.gdstudio.xyz) 浏览器端直连节流 & 缓存 (严守 10s<=5 / 60s<=10, 仅限个人学习参考) */
+const gdBrowserReqs: number[] = [];
+const gdBrowserCache = new Map<string, { at: number; title: string; artist: string; url: string }>();
+
+async function gdBrowserFetchJson(url: string): Promise<any> {
+  const now = Date.now();
+  while (gdBrowserReqs.length && now - gdBrowserReqs[0] > 60_000) gdBrowserReqs.shift();
+  const in10s = gdBrowserReqs.filter(t => now - t <= 10_000).length;
+  if (in10s >= 4 || gdBrowserReqs.length >= 9) {
+    throw new Error('GD音乐台限流保护触发');
+  }
+  gdBrowserReqs.push(now);
+  const resp = await fetch(url, { cache: 'no-store' });
+  if (!resp.ok) throw new Error(`GD音乐台 HTTP ${resp.status}`);
+  return await resp.json();
+}
+
+/** 优先走 5500 本机代理 (ChKSz 网易云歌单 song_id 一步直出或搜索 + 30 分钟缓存 + 本地曲库兜底, 前端零密钥); 失败再回退浏览器直连 GD音乐台 */
+async function resolveBgmTrack(query: string, fallbackTitle: string, fallbackArtist: string, songId = '') {
+  const cacheKey = songId ? `id:${songId}` : query.toLowerCase();
+  const hit = gdBrowserCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < 30 * 60 * 1000) {
+    return hit;
+  }
+
+  try {
+    const resp = await fetch(BGM_SEARCH_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ song_id: songId, title: fallbackTitle, artist: fallbackArtist, mood: query }),
+    });
+    const data = (await resp.json().catch(() => ({}))) as any;
+    if (resp.ok && data?.ok && data?.url) {
+      const track = {
+        at: Date.now(),
+        title: String(data.title || fallbackTitle || query),
+        artist: String(data.artist || fallbackArtist),
+        url: String(data.url),
+      };
+      if (gdBrowserCache.size > 60) gdBrowserCache.clear();
+      gdBrowserCache.set(cacheKey, track);
+      return track;
+    }
+    if ([401, 402, 403, 429].includes(resp.status)) {
+      console.warn(`${TAG}ChKSz 音乐接口受限 (${resp.status}):`, data?.message ?? '');
+    }
+  } catch (error) {
+    console.warn(`${TAG}5500 BGM 接口不可用, 尝试回退 GD音乐台:`, (error as Error)?.message ?? error);
+  }
+
+  // 兜底: 浏览器直连 GD音乐台(music.gdstudio.xyz) (netease / joox / bilibili)
+  for (const src of ['netease', 'joox', 'bilibili']) {
+    try {
+      const tracks = await gdBrowserFetchJson(
+        `https://music-api.gdstudio.xyz/api.php?types=search&source=${src}&name=${encodeURIComponent(query)}&count=3&pages=1`,
+      );
+      if (!Array.isArray(tracks) || !tracks.length) continue;
+      for (const t of tracks.slice(0, 2)) {
+        const tid = t?.id;
+        if (!tid) continue;
+        try {
+          const uData = await gdBrowserFetchJson(
+            `https://music-api.gdstudio.xyz/api.php?types=url&source=${encodeURIComponent(String(t.source || src))}&id=${encodeURIComponent(String(tid))}&br=320`,
+          );
+          const url = String(uData?.url ?? '').trim();
+          if (/^https?:\/\//i.test(url)) {
+            const artist = Array.isArray(t.artist) ? t.artist.join(' / ') : String(t.artist ?? fallbackArtist).trim();
+            const track = { at: Date.now(), title: String(t.name || fallbackTitle || query).trim(), artist, url };
+            if (gdBrowserCache.size > 60) gdBrowserCache.clear();
+            gdBrowserCache.set(cacheKey, track);
+            return track;
+          }
+        } catch {
+          /* 尝试下一首 */
+        }
+      }
+    } catch (error) {
+      console.warn(`${TAG}GD音乐台 (${src}) 跳过:`, (error as Error)?.message ?? error);
+    }
+  }
+
+  return null;
+}
+
+/** 阶段 4 真配乐: 非阻塞搜歌 (ChKSz 歌单直出优先 + 本地曲库兜底) 并通过酒馆原生 playAudio('bgm') 播放 */
+function triggerRealBgm(
+  args: { mood?: string; song_id?: string; title?: string; artist?: string; action?: string },
+  base_request_id: string,
+  boundChatId: string,
+  actionKey: string,
+) {
   const floor = base_request_id.split('-', 1)[0];
+  if (args.action === 'stop') {
+    try {
+      pauseAudio('bgm');
+      currentBgmState = null;
+      notifyWorkbench();
+      if (getDirectorConfig().debug_toast) {
+        toastr.info('已暂停背景音乐', `${TAG}第 ${floor} 楼`, { timeOut: 4000 });
+      }
+    } catch (error) {
+      console.warn(`${TAG}暂停 BGM 失败:`, error);
+    }
+    return;
+  }
+
+  const songId = String(args.song_id ?? '').trim();
+  const title = String(args.title ?? '').trim();
+  const artist = String(args.artist ?? '').trim();
+  const mood = String(args.mood ?? '').trim();
+  const query = [title, artist].filter(Boolean).join(' ').trim() || (mood ? `${mood} 纯音乐` : '') || songId;
+  if (!query) return;
+
+  const dedupeKey = songId ? `id:${songId}` : `${title.toLowerCase()}|${artist.toLowerCase()}|${title ? '' : mood.toLowerCase()}`;
+  if (currentBgmState && currentBgmState.chatId === boundChatId && currentBgmState.key === dedupeKey) {
+    console.info(`${TAG}第 ${floor} 楼 BGM 与当前在播一致 (${dedupeKey}), 跳过不打断`);
+    return;
+  }
+
+  void (async () => {
+    try {
+      const track = await resolveBgmTrack(query, title, artist, songId);
+      if (!isActionStillValid(actionKey, boundChatId)) {
+        console.info(`${TAG}第 ${floor} 楼 BGM 返回时已重 roll/切换聊天, 静默丢弃`);
+        return;
+      }
+      if (!track?.url) {
+        console.warn(`${TAG}第 ${floor} 楼搜歌未命中: ${query}`);
+        if (getDirectorConfig().debug_toast) {
+          toastr.warn(`未找到合适曲目: ${title || mood}`, `${TAG}第 ${floor} 楼`, { timeOut: 5000 });
+        }
+        return;
+      }
+      const displayTitle = track.artist ? `${track.title} - ${track.artist}` : track.title;
+      playAudio('bgm', { title: displayTitle, url: track.url });
+      currentBgmState = { chatId: boundChatId, key: dedupeKey, title: track.title, artist: track.artist };
+      notifyWorkbench();
+      beacon(`bgm_ok ${base_request_id} ${displayTitle.slice(0, 40)}`);
+      if (getDirectorConfig().debug_toast) {
+        toastr.success(`🎵 《${displayTitle}》`, `${TAG}第 ${floor} 楼配乐`, { timeOut: 8000 });
+      }
+    } catch (error) {
+      console.warn(`${TAG}第 ${floor} 楼 BGM 播放异常:`, error);
+    }
+  })();
+}
+
+/** 渲染楼层语音胶囊: 已有 .dyt-media 的图片卡 → 叠在图片左下角; 纯文字楼/图还在 loading → .mes_text 底部兜底药丸 */
+function upsertDirectorVoicePill(floor: number, actionKey: string, character: string, line: string, audioUrl: string) {
+  try {
+    const doc = window.parent?.document;
+    if (!doc) return;
+    const audioPath = toRelativeVoicePath(audioUrl);
+    const playUrl = resolveVoicePlayUrl(audioPath);
+    if (!playUrl) return;
+    ensureDirectorStyles(doc);
+    floorVoiceMap.set(floor, { actionKey, character, line, audioPath });
+
+    // 同楼层若已有已渲染出 .dyt-media 的图片卡 → 直接叠到图片左下角, 不再在底部挂 pill
+    const imageCard = doc.querySelector(
+      `#chat .mes[mesid="${floor}"] .mes_text .dyt-image-card`,
+    ) as HTMLElement | null;
+    if (imageCard?.querySelector('.dyt-media')) {
+      mountVoiceOverlayIntoCard(imageCard, floor);
+      return;
+    }
+
+    const mesText = doc.querySelector(`#chat .mes[mesid="${floor}"] .mes_text`);
+    if (!mesText) return;
+    let pill = mesText.querySelector('.dyt-voice-pill') as HTMLElement | null;
+    if (!pill) {
+      pill = doc.createElement('button');
+      pill.setAttribute('type', 'button');
+      pill.className = 'dyt-voice-pill';
+      mesText.appendChild(pill);
+    }
+    pill.dataset.actionKey = actionKey;
+    pill.dataset.voiceUrl = playUrl;
+    pill.title = `点击播放/暂停：${character}「${line}」`;
+    pill.innerHTML =
+      `<span class="dyt-voice-icon" aria-hidden="true">${VOICE_ICON_PLAY}</span>` +
+      `<span class="dyt-voice-text"><b>${escapeHtml(character)}</b>「${escapeHtml(line)}」</span>`;
+    const pillEl = pill;
+    if (activeVoicePlayback && activeVoicePlayback.url === playUrl && !activeVoicePlayback.audio.paused) {
+      activeVoicePlayback.el = pillEl;
+      activeVoicePlayback.playingClass = 'dyt-voice-pill--playing';
+      setVoiceButtonPlaying(pillEl, 'dyt-voice-pill--playing', true);
+    }
+    pill.onclick = e => {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleDirectorVoiceAudio(resolveVoicePlayUrl(audioPath), pillEl, 'dyt-voice-pill--playing');
+    };
+  } catch (error) {
+    console.warn(`${TAG}渲染楼层语音胶囊失败:`, error);
+  }
+}
+
+function removeDirectorVoicePill(floor: number, expectedKey?: string) {
+  try {
+    const cached = floorVoiceMap.get(floor);
+    if (cached && (!expectedKey || cached.actionKey === expectedKey)) {
+      floorVoiceMap.delete(floor);
+    }
+    const doc = window.parent?.document;
+    if (!doc) return;
+    const mes = doc.querySelector(`#chat .mes[mesid="${floor}"]`);
+    if (!mes) return;
+    const pill = mes.querySelector('.mes_text .dyt-voice-pill') as HTMLElement | null;
+    if (pill && (!expectedKey || !pill.dataset.actionKey || pill.dataset.actionKey === expectedKey)) {
+      if (activeVoicePlayback?.el === pill) stopActiveVoicePlayback();
+      pill.remove();
+    }
+    const overlay = mes.querySelector('.mes_text .dyt-voice-overlay') as HTMLElement | null;
+    if (overlay && (!expectedKey || !overlay.dataset.actionKey || overlay.dataset.actionKey === expectedKey)) {
+      if (activeVoicePlayback?.el === overlay) stopActiveVoicePlayback();
+      overlay.remove();
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 角色短台词语音提示音: 非阻塞调 5500 /api/tts (<1s 豆包合成) 并自动轻播一声 */
+function triggerRealTts(
+  args: { character?: string; line?: string },
+  base_request_id: string,
+  boundChatId: string,
+  actionKey: string,
+) {
+  const [floorStr, swipeStr] = base_request_id.split('-');
+  const floor = Number(floorStr) || 0;
+  const swipe = Number(swipeStr) || 0;
+  const character = String(args.character ?? '').trim() || '角色';
+  const line = String(args.line ?? '').trim().slice(0, 30);
+  if (!line) return;
+
+  void (async () => {
+    try {
+      const resp = await fetch(TTS_SPEAK_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ character, line, floor, swipe }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as any;
+      if (!isActionStillValid(actionKey, boundChatId)) {
+        removeDirectorVoicePill(floor, actionKey);
+        return;
+      }
+      if (!resp.ok || !data?.ok || !data?.audio_url) {
+        console.warn(`${TAG}第 ${floor} 楼 TTS 合成失败:`, data?.message ?? resp.status);
+        return;
+      }
+      const rawAudioUrl = String(data.audio_url);
+      const audioPath = toRelativeVoicePath(rawAudioUrl);
+      // 合成成功立即持久化 (跨刷新/切聊天/手机端恢复)
+      savePersistedFloorVoice(boundChatId, {
+        floor,
+        swipe,
+        character,
+        line,
+        audioPath,
+        updatedAt: Date.now(),
+      });
+      upsertDirectorVoicePill(floor, actionKey, character, line, rawAudioUrl);
+      notifyWorkbench();
+      beacon(`tts_ok ${base_request_id} ${character}`);
+      // 自动轻播一声: 走统一播放控制器 (按钮同步进入播放态; 自动播放受限时静默, 用户可点胶囊重播)
+      try {
+        const btn = window.parent?.document?.querySelector(
+          `#chat .mes[mesid="${floor}"] .mes_text .dyt-voice-overlay, #chat .mes[mesid="${floor}"] .mes_text .dyt-voice-pill`,
+        ) as HTMLElement | null;
+        if (btn) {
+          const playingClass = btn.classList.contains('dyt-voice-overlay')
+            ? 'dyt-voice-overlay--playing'
+            : 'dyt-voice-pill--playing';
+          toggleDirectorVoiceAudio(resolveVoicePlayUrl(audioPath), btn, playingClass);
+        }
+      } catch {
+        /* ignore */
+      }
+    } catch (error) {
+      console.warn(`${TAG}第 ${floor} 楼 TTS 异常:`, error);
+    }
+  })();
+}
+
+/** 演出类工具执行: show_image 走阶段 2 真出图; play_music 走阶段 4 真配乐; speak 走角色语音提示音 (均非阻塞) */
+function executeTool(call: ToolCall, base_request_id: string, boundChatId: string, actionKey: string) {
+  console.info(`${TAG}导演调用 ${call.function.name}(${call.function.arguments})`);
   if (call.function.name === 'show_image') {
-    const args = JSON.parse(call.function.arguments) as { subject?: string; prompt?: string };
-    toastr.success(`出图: ${args.subject ?? ''} —— ${args.prompt ?? ''}`, `${TAG}第 ${floor} 楼`, { timeOut: 30000 });
+    const args = parseToolArgs(call.function.arguments) as {
+      subject?: string;
+      camera_type?: string;
+      camera?: string;
+      prompt?: string;
+      pose_id?: string;
+      characters?: string[];
+      outfit_ids?: string[];
+      style?: string;
+      use_prev_image?: boolean;
+    };
+    triggerRealImageGeneration(args, base_request_id, boundChatId, actionKey);
   } else if (call.function.name === 'play_music') {
-    const args = JSON.parse(call.function.arguments) as { mood?: string; title?: string };
-    toastr.success(`配乐: ${args.title ? `《${args.title}》` : ''}${args.mood ?? ''}`, `${TAG}第 ${floor} 楼`, { timeOut: 30000 });
+    const args = parseToolArgs(call.function.arguments) as { mood?: string; song_id?: string; title?: string; artist?: string; action?: string };
+    triggerRealBgm(args, base_request_id, boundChatId, actionKey);
+  } else if (call.function.name === 'speak') {
+    const args = parseToolArgs(call.function.arguments) as { character?: string; line?: string };
+    triggerRealTts(args, base_request_id, boundChatId, actionKey);
+  }
+}
+
+/** get_bgm_candidates: 从用户精选网易云歌单按氛围抽取候选歌曲 */
+async function queryBgmCandidates(args: { mood?: string; playlist_id?: string; count?: number }, boundChatId: string) {
+  if (!chatBoundOk(boundChatId)) {
+    return { ok: false, error: { code: 'chat_mismatch', message: '聊天已切换' } };
+  }
+  const qs = new URLSearchParams();
+  if (args.mood) qs.set('mood', String(args.mood));
+  if (args.playlist_id) qs.set('playlist_id', String(args.playlist_id));
+  if (typeof args.count === 'number' && args.count > 0) qs.set('count', String(Math.min(12, Math.floor(args.count))));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 18_000);
+  try {
+    const resp = await fetch(`${BGM_CANDIDATES_URL}?${qs.toString()}`, { signal: controller.signal });
+    const data = await resp.json().catch(() => ({}));
+    return resp.ok ? data : { ok: false, error: data?.error ?? `HTTP ${resp.status}`, message: data?.message ?? '' };
+  } catch (error) {
+    return { ok: false, error: 'bgm_candidates_failed', message: String((error as Error)?.message ?? error).slice(0, 200) };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 /** 执行一次工具调用并返回 role:'tool' 的回填内容 (查询类返回真实资料, 演出类返回执行结果) */
-async function executeToolCall(call: ToolCall, base_request_id: string, boundChatId: string): Promise<string> {
+async function executeToolCall(call: ToolCall, base_request_id: string, boundChatId: string, actionKey: string): Promise<string> {
   const name = call.function.name;
   try {
     if (name === 'get_story_context') {
@@ -407,10 +2264,36 @@ async function executeToolCall(call: ToolCall, base_request_id: string, boundCha
       recordDebugQuery(summarizeQuery(name, result));
       return JSON.stringify(result);
     }
+    if (name === 'pick_palette') {
+      const result = await pickPalette(parseToolArgs(call.function.arguments), boundChatId);
+      recordDebugQuery(summarizeQuery(name, result));
+      return JSON.stringify(result);
+    }
+    if (name === 'get_bgm_candidates') {
+      const result = await queryBgmCandidates(parseToolArgs(call.function.arguments), boundChatId);
+      recordDebugQuery(result?.ok ? `歌单(${result.playlist?.name?.slice(0, 8) ?? ''}:${result.candidates?.length ?? 0}首)` : '歌单不可用');
+      return JSON.stringify(result);
+    }
+    if (name === 'get_poses') {
+      const a = parseToolArgs(call.function.arguments);
+      const qs = new URLSearchParams();
+      if (a.group) qs.set('group', String(a.group));
+      if (a.keyword) qs.set('keyword', String(a.keyword));
+      if (a.angle) qs.set('angle', String(a.angle));
+      if (a.limit) qs.set('limit', String(a.limit));
+      const data = await fetchJson<any>(`${POSES_QUERY_URL}?${qs.toString()}`);
+      const result = data?.ok ? data : { ok: false, error: 'poses_unavailable', message: '姿势库不可用' };
+      recordDebugQuery(result.ok ? `姿势库(${result.items?.length ?? 0}张)` : '姿势库不可用');
+      return JSON.stringify(result);
+    }
     if (name === 'nothing' || PERFORMANCE_TOOLS.has(name)) {
-      executeTool(call, base_request_id); // 阶段 1 假执行: 日志 + toast
+      executeTool(call, base_request_id, boundChatId, actionKey);
       recordDebugDecision(name);
-      return JSON.stringify({ ok: true, action: name });
+      return JSON.stringify(
+        name === 'show_image'
+          ? { ok: true, action: name, status: 'submitted', message: '已提交后台出图, 完成后自动呈现' }
+          : { ok: true, action: name },
+      );
     }
     const result = { ok: false, error: { code: 'unknown_tool', message: `未知工具: ${name}` } };
     recordDebugQuery(summarizeQuery(name, result));
@@ -741,7 +2624,7 @@ async function queryOutfit(boundChatId: string) {
           hitKey = keys[0];
         }
       }
-      if (hit && typeof hit === 'object' && hit.outfit_id) {
+      if (hit && typeof hit === 'object' && (hit.outfit_id || hit.description)) {
         const floor = Number(hit.floor ?? 0);
         const stale = floor < getLastMessageId();
         const displayName = hit.character_name ?? hitKey ?? cur ?? '';
@@ -750,8 +2633,10 @@ async function queryOutfit(boundChatId: string) {
           source: 'set_outfit',
           character: hitKey,
           character_name: displayName,
-          outfit_id: hit.outfit_id,
+          outfit_id: hit.outfit_id || '',
           name: hit.name ?? '',
+          description: hit.description ?? '',
+          keywords: hit.keywords ?? '',
           floor,
           reason: hit.reason ?? '',
           updated_at: hit.updated_at ?? null,
@@ -863,13 +2748,19 @@ async function queryWardrobe(args: { character?: string; scene?: string; season?
   return { ok: true, source: 'assets', total: raw.length, matched: matched.length, limit, items, ...(args.character ? { character_resolved: !!charId, character_id: charId ?? null } : {}) };
 }
 
-/** set_outfit: 把「当前造型」按聊天写入聊天变量 (只改自己那片, 不整表覆盖) */
-async function setOutfit(args: { character: string; outfit_id: string; reason?: string }, boundChatId: string, floor: number) {
+/** set_outfit: 把「当前造型」按聊天写入聊天变量 (衣柜套装与剧情原文服装统一管理, 只改自己那片) */
+async function setOutfit(
+  args: { character: string; outfit_id?: string; custom_outfit?: string; reason?: string },
+  boundChatId: string,
+  floor: number,
+) {
   if (!chatBoundOk(boundChatId)) {
     return { ok: false, error: { code: 'chat_mismatch', message: `当前聊天已切换 (绑定 ${boundChatId.slice(0, 10)}), 拒绝写入新聊天` } };
   }
-  if (!args.character || !args.outfit_id) {
-    return { ok: false, error: { code: 'bad_input', message: 'set_outfit 需要 character 与 outfit_id' } };
+  const outfitId = String(args.outfit_id ?? '').trim();
+  const customOutfit = String(args.custom_outfit ?? '').trim();
+  if (!args.character || (!outfitId && !customOutfit)) {
+    return { ok: false, error: { code: 'bad_input', message: 'set_outfit 需要 character, 并且 outfit_id 与 custom_outfit 至少传一个' } };
   }
   const chars = await getCharacters();
   const charId = normalizeCharacterId(args.character, chars);
@@ -883,19 +2774,35 @@ async function setOutfit(args: { character: string; outfit_id: string; reason?: 
       displayName = names.find((x: any) => { const s = String(x).trim(); return s && !/\{\{.*\}\}/.test(s); }) ?? charId;
     }
   }
-  let name = args.outfit_id;
-  const env = await fetchJson<any>(`${ASSETS_BASE}/wardrobe.json`);
-  const rows = env?.rows;
-  if (Array.isArray(rows)) {
-    const hit = rows.find(o => o.id === args.outfit_id);
-    if (hit?.name) name = hit.name;
+  let name = outfitId;
+  let description = '';
+  let keywords = '';
+  let sourceKind: 'wardrobe' | 'custom_outfit' = 'wardrobe';
+  if (outfitId) {
+    const env = await fetchJson<any>(`${ASSETS_BASE}/wardrobe.json`);
+    const rows = env?.rows;
+    if (Array.isArray(rows)) {
+      const hit = rows.find(o => o.id === outfitId);
+      if (hit) {
+        if (hit.name) name = hit.name;
+        description = String(hit.description ?? '').trim();
+        keywords = String(hit.keywords ?? '').trim();
+      }
+    }
+  } else {
+    sourceKind = 'custom_outfit';
+    name = customOutfit.slice(0, 24);
+    description = customOutfit;
   }
   const chatKey = String(boundChatId);
   const vars = getVariables({ type: 'chat' });
   const chat = { ...(vars?.[chatKey] ?? {}) };
   chat[key] = {
-    outfit_id: args.outfit_id,
+    outfit_id: outfitId,
     name,
+    description,
+    keywords,
+    source: sourceKind,
     floor,
     reason: args.reason ?? '',
     updated_at: Date.now(),
@@ -905,15 +2812,122 @@ async function setOutfit(args: { character: string; outfit_id: string; reason?: 
   return {
     ok: true,
     source: 'chat_var',
+    source_kind: sourceKind,
     chat_id: chatKey,
     character: key,
     character_name: displayName,
     resolved: !unresolved,
     unresolved,
-    outfit_id: args.outfit_id,
+    outfit_id: outfitId,
     name,
+    description,
+    keywords,
     floor,
+    ...(sourceKind === 'custom_outfit' ? { note: '已按剧情原文锁定服装描述, 后续出图自动强制带上' } : {}),
     ...(unresolved ? { note: `称呼「${args.character}」未匹配到角色库 id, 已按原文记录 (unresolved)` } : {}),
+  };
+}
+
+/** 读按聊天 id 分片的独立聊天变量 (如 导演台当前色卡 / 导演台最近成图) */
+function readChatScopedVar<T = any>(key: string, boundChatId: string): T | null {
+  try {
+    const vars = getVariables({ type: 'chat' }) as Record<string, any>;
+    const map = vars?.[key];
+    if (!map || typeof map !== 'object') return null;
+    const entry = map[String(boundChatId)];
+    return entry && typeof entry === 'object' ? (entry as T) : null;
+  } catch (error) {
+    console.warn(`${TAG}读聊天变量 ${key} 失败:`, error);
+    return null;
+  }
+}
+
+/** 写按聊天 id 分片的独立聊天变量 (只改本 key 下本聊天的分片, 不整表覆盖) */
+function writeChatScopedVar(key: string, boundChatId: string, value: any) {
+  try {
+    const vars = getVariables({ type: 'chat' }) as Record<string, any>;
+    const prev = vars?.[key];
+    const map = prev && typeof prev === 'object' && !Array.isArray(prev) ? { ...prev } : {};
+    map[String(boundChatId)] = value;
+    insertOrAssignVariables({ [key]: map }, { type: 'chat' });
+  } catch (error) {
+    console.warn(`${TAG}写聊天变量 ${key} 失败:`, error);
+  }
+}
+
+/** POST JSON (带超时); 非 2xx 或解析失败抛出 */
+async function postJson<T>(url: string, body: any, timeoutMs: number): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body ?? {}),
+      signal: controller.signal,
+    });
+    const text = await resp.text();
+    let parsed: any = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!resp.ok) {
+      const message = parsed?.message ?? text.slice(0, 200) ?? `HTTP ${resp.status}`;
+      throw new Error(`HTTP ${resp.status}: ${message}`);
+    }
+    if (parsed === null) throw new Error('返回非 JSON');
+    return parsed as T;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** pick_palette: 调 5500 从 Sakugabooru 实抽 7 色色卡, 按 boundChatId 存入聊天变量并返回给导演 */
+async function pickPalette(args: { reason?: string; tags?: string; mood?: string }, boundChatId: string) {
+  if (!chatBoundOk(boundChatId)) {
+    return { ok: false, error: { code: 'chat_mismatch', message: `当前聊天已切换 (绑定 ${boundChatId.slice(0, 10)}), 拒绝切换色卡` } };
+  }
+  let data: any;
+  try {
+    data = await postJson<any>(
+      SAKUGA_PALETTE_URL,
+      {
+        ...(args.tags ? { tags: String(args.tags).trim() } : {}),
+        ...(args.mood ? { mood: String(args.mood).trim() } : {}),
+      },
+      PALETTE_TIMEOUT_MS,
+    );
+  } catch (error) {
+    return {
+      ok: false,
+      error: { code: 'palette_unavailable', message: `色卡服务不可用: ${String((error as Error)?.message ?? error).slice(0, 200)}` },
+    };
+  }
+  if (!data?.ok || !data?.custom_style || !Array.isArray(data?.hex_colors)) {
+    return {
+      ok: false,
+      error: { code: 'palette_failed', message: String(data?.message ?? '色卡服务未返回有效色卡').slice(0, 200) },
+    };
+  }
+  const record = {
+    palette_id: data.palette_id ?? '',
+    name: String(data.name ?? '').trim(),
+    custom_style: data.custom_style,
+    hex_colors: data.hex_colors,
+    provenance: data.provenance ?? {},
+    scene_reason: String(args.reason ?? ''),
+    updated_at: Date.now(),
+  };
+  writeChatScopedVar(CHAT_PALETTE_KEY, boundChatId, record);
+  notifyWorkbench();
+  console.info(`${TAG}色卡已切换: ${record.palette_id} (${record.hex_colors.join(' ')})`);
+  return {
+    ok: true,
+    ...record,
+    ...(data.fallback ? { fallback: true } : {}),
+    ...(args.reason ? { note: '已记入本聊天色卡, 后续同场景出图自动沿用' } : {}),
   };
 }
 
@@ -959,7 +2973,7 @@ function recordDebugQuery(summary: string) {
 
 function recordDebugDecision(tool: string) {
   if (!debugTrace) return;
-  const label = ({ nothing: '不演', show_image: '出图', play_music: '换歌' } as Record<string, string>)[tool] ?? tool;
+  const label = ({ nothing: '不演', show_image: '出图', play_music: '换歌', speak: '语音' } as Record<string, string>)[tool] ?? tool;
   if (!debugTrace.decisions.includes(label)) debugTrace.decisions.push(label);
 }
 
@@ -998,7 +3012,10 @@ function summarizeQuery(tool: string, result: any): string {
     return `衣柜·命中${result.matched ?? 0}/${result.total ?? 0}`;
   }
   if (tool === 'set_outfit') {
-    return `已换装·${result.name ?? result.outfit_id ?? ''}`;
+    return `已锁定服装·${result.name ?? result.outfit_id ?? ''}${result.source_kind === 'custom_outfit' ? '(原文)' : ''}`;
+  }
+  if (tool === 'pick_palette') {
+    return `色卡·${result.palette_id ?? '失败'}${result.fallback ? '(兜底)' : ''}`;
   }
   return tool;
 }
@@ -1012,7 +3029,9 @@ function emitDebugTrace(base_request_id: string) {
   const line = `第 ${floor} 楼: ${queries}; 决定: ${decision}${failure}`;
   console.info(`${TAG}[足迹] ${line}`);
   beacon(`trace ${line}`);
-  toastr.info(line, `${TAG}足迹`, { timeOut: 10000 });
+  if (getDirectorConfig().debug_toast) {
+    toastr.info(line, `${TAG}足迹`, { timeOut: 10000 });
+  }
   debugTrace = null;
 }
 
@@ -1093,6 +3112,11 @@ function voidActionsFor(chatId: string, floor: number, reason: string): ActionEn
   if (hit.length) {
     actionLogDirty = true;
     flushActionLog();
+    removeDirectorImageCard(floor);
+    removeDirectorVoicePill(floor);
+    deletePersistedFloorShot(chatId, floor);
+    deletePersistedFloorVoice(chatId, floor);
+    notifyWorkbench();
   }
   return hit;
 }
@@ -1132,16 +3156,16 @@ const handled = new Set<string>();
 /** 串行队列: 桥的导演回合必须串行, 不能并发抢占 */
 let queue: Promise<void> = Promise.resolve();
 
-async function handleFloor(message_id: number, chat_id: string) {
+async function handleFloor(message_id: number, chat_id: string, opts?: { forceManual?: boolean }) {
   try {
-    await handleFloorInner(message_id, chat_id);
+    await handleFloorInner(message_id, chat_id, opts);
   } catch (error) {
     console.error(`${TAG}处理第 ${message_id} 楼时出错:`, error);
     toastr.error(String((error as Error)?.message ?? error).slice(0, 300), `${TAG}处理出错`);
   }
 }
 
-async function handleFloorInner(message_id: number, chat_id: string) {
+async function handleFloorInner(message_id: number, chat_id: string, opts?: { forceManual?: boolean }) {
   beacon(`handle ${message_id} chat=${String(chat_id).slice(0, 10)}`);
 
   // 等正文落楼: message_received 可能在文本写入前触发 (本环境实测如此).
@@ -1177,20 +3201,35 @@ async function handleFloorInner(message_id: number, chat_id: string) {
   handled.add(key);
 
   console.info(`${TAG}第 ${message_id} 楼 (swipe ${swipe_id}) 已生成, 交给导演审阅…`);
-  toastr.info(`第 ${message_id} 楼 (swipe ${swipe_id})`, `${TAG}交给导演审阅`, { timeOut: 5000 });
+  if (getDirectorConfig().debug_toast) {
+    toastr.info(`第 ${message_id} 楼 (swipe ${swipe_id})`, `${TAG}交给导演审阅`, { timeOut: 5000 });
+  }
   // 阶段 3: 若有本聊天的未告知作废, 让导演知道楼被重写过; 通知送达成功后才销账
   const pendingVoid = peekUntoldVoid(chat_id);
+  const recentCamIds = readChatScopedVar<string[]>(CHAT_RECENT_CAMERAS_KEY, chat_id);
+  const recentCamHint =
+    Array.isArray(recentCamIds) && recentCamIds.length
+      ? `【机位轮换约束】最近已用机位：${recentCamIds
+          .map(id => CAMERA_POOL.find(c => c.id === id)?.name || id)
+          .join('、')} —— 本楼若出图，严禁重复以上机位，必须从其余机位里选。\n`
+      : '';
+  const manualHint = opts?.forceManual
+    ? '【用户手动要求重新审阅/补拍本楼】请重新评估本楼剧情；若适合出图请换一组新机位重拍，不要因之前已审过而直接跳过。\n'
+    : '';
   const messages: ChatMessage[] = [
     { role: 'system', content: DIRECTOR_RULES },
     {
       role: 'user',
       content:
         (pendingVoid ? `${pendingVoid.text}\n\n` : '') +
+        manualHint +
+        recentCamHint +
         `第 ${message_id} 楼剧情已生成 (swipe ${swipe_id})。` +
-        `请阅读以下内容, 按你的判断调用工具 (nothing / show_image / play_music; 信息不足可先查 get_story_context / get_character_info / get_outfit):\n\n${text}`,
+        `请阅读以下内容, 按你的判断调用工具 (nothing / show_image / play_music / speak; 有鲜活角色对白时优先调 speak 轻播一句 ≤20 字角色台词提示音; 信息不足可先查 get_story_context / get_character_info / get_outfit / get_wardrobe; 仅在场景明显切换时调 pick_palette):\n\n${text}`,
     },
   ];
-  await runDirectorRound(`dyt-${chat_id}`, `${message_id}-${swipe_id}`, messages);
+  const reqId = opts?.forceManual ? `${message_id}-${swipe_id}-m${Date.now()}` : `${message_id}-${swipe_id}`;
+  await runDirectorRound(`${getSessionPrefix()}${chat_id}`, reqId, messages);
   if (pendingVoid) {
     markVoidTold(pendingVoid.key);
   }
@@ -1216,9 +3255,360 @@ function enqueueFloor(message_id: number, type: string) {
     });
 }
 
+// ---------------------------------------------------------------------------
+// 导演台工作台桥接 (供 workbench.ts 前端 UI 读写; 纯数据, 不含 DOM 渲染)
+// ---------------------------------------------------------------------------
+
+function getCurrentChatIdSafe(): string {
+  try {
+    return SillyTavern.getCurrentChatId() || '';
+  } catch {
+    return '';
+  }
+}
+
+function getLiveFloorSwipe(floor: number): number | null {
+  try {
+    const msg = getChatMessages(floor, { include_swipes: true })[0];
+    if (!msg) return null;
+    return msg.swipe_id ?? 0;
+  } catch {
+    return null;
+  }
+}
+
+/** 招牌色卡中文名兜底映射 (避免界面直接暴露程序员英文 ID) */
+const CURATED_PALETTE_NAMES: Record<string, string> = {
+  autumn_night_clean: '秋夜路灯·清透蓝紫暖金',
+  sunny_sky_shinkai: '新海诚式·高透明晴空正午',
+  summer_film_day: '日系剧场版·通透暖阳日常',
+  sakuga_114428_warm: 'Sakuga #114428·黄昏暖绿金',
+  rainy_neon_cool: '雨夜冷蓝·清透窗边霓虹',
+  indoor_warm_cozy: '室内暖光·咖啡馆与居家柔光',
+  morning_mist_fresh: '清晨微光·薄雾淡金青',
+  suspense_crimson_teal: '悬疑冷青·暗红张力夜色',
+};
+
+/** 从色卡记录提取至多 7 个 hex 色点 (hex_colors / colors / custom_style 正则兜底) */
+function extractPaletteColors(record: any): string[] {
+  const colors: string[] = [];
+  const collect = (raw: unknown) => {
+    const matches = String(raw ?? '').match(/#[0-9A-Fa-f]{6}/g) ?? [];
+    for (const hex of matches) {
+      const normalized = hex.toUpperCase();
+      if (!colors.includes(normalized)) colors.push(normalized);
+      if (colors.length >= 7) return;
+    }
+  };
+  const source = Array.isArray(record?.hex_colors)
+    ? record.hex_colors
+    : Array.isArray(record?.colors)
+      ? record.colors
+      : [];
+  source.forEach(collect);
+  if (colors.length < 7) collect(record?.custom_style);
+  return colors.slice(0, 7);
+}
+
+function getCurrentPaletteInfo(): { id: string; name: string; colors: string[] } | null {
+  try {
+    const chatId = getCurrentChatIdSafe();
+    if (!chatId) return null;
+    const record = readChatScopedVar<any>(CHAT_PALETTE_KEY, chatId);
+    if (!record || typeof record !== 'object') return null;
+    const colors = extractPaletteColors(record);
+    const id = String(record.palette_id ?? record.paletteId ?? record.id ?? '').trim();
+    const customStyle = String(record.custom_style ?? '').trim();
+    if (!id && !customStyle && !colors.length) return null;
+    const storedName = String(record.name ?? '').trim();
+    const name = storedName || CURATED_PALETTE_NAMES[id] || id || '已定色卡';
+    return { id: id || 'custom-palette', name, colors };
+  } catch {
+    return null;
+  }
+}
+
+function clearCurrentPaletteInfo() {
+  try {
+    const chatId = getCurrentChatIdSafe();
+    if (chatId) writeChatScopedVar(CHAT_PALETTE_KEY, chatId, null);
+    toastr.info('已清除当前色卡，下幕自动重抽', TAG);
+    notifyWorkbench();
+  } catch (error) {
+    console.warn(`${TAG}清除色卡失败:`, error);
+  }
+}
+
+function getWorkbenchCurrentBgm(): { title: string; artist: string } | null {
+  const chatId = getCurrentChatIdSafe();
+  if (!chatId || !currentBgmState || currentBgmState.chatId !== chatId) return null;
+  return { title: currentBgmState.title, artist: currentBgmState.artist };
+}
+
+function stopWorkbenchBgm() {
+  try {
+    pauseAudio('bgm');
+  } catch (error) {
+    console.warn(`${TAG}暂停 BGM 失败:`, error);
+  }
+  currentBgmState = null;
+  notifyWorkbench();
+}
+
+/** 合并当前聊天的剧照索引与语音索引 (均按 live swipe 过滤), 按楼层倒序返回 */
+function buildDirectorTimeline(): DirectorTimelineItem[] {
+  try {
+    const chatId = getCurrentChatIdSafe();
+    if (!chatId) return [];
+    const shotsIndex = readChatScopedVar<Record<string, PersistedFloorShot>>(CHAT_SHOTS_INDEX_KEY, chatId) ?? {};
+    const voicesIndex = readChatScopedVar<Record<string, PersistedFloorVoice>>(CHAT_VOICES_INDEX_KEY, chatId) ?? {};
+    const liveSwipes = new Map<number, number | null>();
+    const swipeOf = (floor: number): number | null => {
+      if (!liveSwipes.has(floor)) liveSwipes.set(floor, getLiveFloorSwipe(floor));
+      return liveSwipes.get(floor) ?? null;
+    };
+    const items = new Map<number, DirectorTimelineItem>();
+
+    if (shotsIndex && typeof shotsIndex === 'object') {
+      for (const entry of Object.values(shotsIndex)) {
+        if (!entry || !Array.isArray(entry.shots) || !entry.shots.length) continue;
+        const live = swipeOf(entry.floor);
+        if (live === null || live !== entry.swipe) continue;
+        const activeIdx = Math.max(0, Math.min(Number(entry.activeIdx) || 0, entry.shots.length - 1));
+        items.set(entry.floor, {
+          floor: entry.floor,
+          swipe: entry.swipe,
+          subject: String(entry.subject ?? ''),
+          activeIdx,
+          ...(entry.judgeReason ? { judgeReason: entry.judgeReason } : {}),
+          shots: entry.shots.map(shot => ({
+            camId: String(shot.camId ?? ''),
+            camName: String(shot.camName ?? ''),
+            displayUrl: resolveDirectorMediaUrl(String(shot.galleryUrl || shot.imageUrl || '')),
+            ...(shot.sec ? { sec: shot.sec } : {}),
+          })),
+          voice: null,
+          updatedAt: Number(entry.updatedAt) || 0,
+        });
+      }
+    }
+
+    if (voicesIndex && typeof voicesIndex === 'object') {
+      for (const entry of Object.values(voicesIndex)) {
+        if (!entry || typeof entry !== 'object') continue;
+        const live = swipeOf(entry.floor);
+        if (live === null || live !== entry.swipe) continue;
+        const playUrl = resolveVoicePlayUrl(entry.audioPath);
+        if (!playUrl) continue;
+        const voice = { character: String(entry.character ?? ''), line: String(entry.line ?? ''), playUrl };
+        const existing = items.get(entry.floor);
+        if (existing) {
+          existing.voice = voice;
+          existing.updatedAt = Math.max(existing.updatedAt, Number(entry.updatedAt) || 0);
+        } else {
+          items.set(entry.floor, {
+            floor: entry.floor,
+            swipe: entry.swipe,
+            subject: '',
+            activeIdx: 0,
+            shots: [],
+            voice,
+            updatedAt: Number(entry.updatedAt) || 0,
+          });
+        }
+      }
+    }
+
+    return [...items.values()].sort((a, b) => b.floor - a.floor);
+  } catch (error) {
+    console.warn(`${TAG}读取工作台时间轴失败:`, error);
+    return [];
+  }
+}
+
+/** 工作台切换某楼机位: 同步刷新楼层卡片 DOM (保留左下角语音叠层) + 异步上传图库并持久化 */
+function selectFloorShotFromWorkbench(floor: number, nextIdx: number) {
+  try {
+    const chatId = getCurrentChatIdSafe();
+    if (!chatId) return;
+    const index = readChatScopedVar<Record<string, PersistedFloorShot>>(CHAT_SHOTS_INDEX_KEY, chatId);
+    if (!index || typeof index !== 'object') return;
+    const liveSwipe = getLiveFloorSwipe(floor);
+    if (liveSwipe === null) return;
+    const entry =
+      index[`${floor}:${liveSwipe}`] ??
+      Object.values(index).find(item => item?.floor === floor && item?.swipe === liveSwipe);
+    if (!entry || !Array.isArray(entry.shots) || !entry.shots.length) return;
+    const idx = Math.max(0, Math.min(Math.floor(Number(nextIdx) || 0), entry.shots.length - 1));
+    const actionKey = `restored:${chatId}:${floor}:${entry.swipe}`;
+    const activeIdxRef = { idx, userPicked: true, judgeReason: entry.judgeReason };
+    renderMultiShotCard(
+      floor,
+      actionKey,
+      entry.subject,
+      entry.shots,
+      entry.shots.length,
+      entry.shots.length,
+      activeIdxRef,
+      { chatId, swipe: entry.swipe },
+    );
+    // 立即持久化 activeIdx, 工作台缩略图高亮/重进恢复马上生效
+    savePersistedFloorShot(chatId, {
+      floor,
+      swipe: entry.swipe,
+      subject: entry.subject,
+      activeIdx: idx,
+      judgeReason: entry.judgeReason,
+      shots: entry.shots,
+      updatedAt: Date.now(),
+    });
+    const picked = entry.shots[idx];
+    if (picked) {
+      void uploadShotToTavernGallery(picked).then(() => {
+        if (getCurrentChatIdSafe() !== chatId) return;
+        savePersistedFloorShot(chatId, {
+          floor,
+          swipe: entry.swipe,
+          subject: entry.subject,
+          activeIdx: idx,
+          judgeReason: entry.judgeReason,
+          shots: entry.shots,
+          updatedAt: Date.now(),
+        });
+        notifyWorkbench();
+      });
+    }
+  } catch (error) {
+    console.warn(`${TAG}工作台切换机位失败:`, error);
+  }
+}
+
+/** 工作台撤图: 删除楼层卡片与持久化剧照; 若本楼有语音则自动退回底部 .dyt-voice-pill */
+function removeFloorShotFromWorkbench(floor: number) {
+  try {
+    const chatId = getCurrentChatIdSafe();
+    if (!chatId) return;
+    removeDirectorImageCard(floor);
+    deletePersistedFloorShot(chatId, floor);
+    const cachedVoice = floorVoiceMap.get(floor);
+    if (cachedVoice) {
+      upsertDirectorVoicePill(floor, cachedVoice.actionKey, cachedVoice.character, cachedVoice.line, cachedVoice.audioPath);
+    }
+    notifyWorkbench();
+  } catch (error) {
+    console.warn(`${TAG}工作台撤图失败:`, error);
+  }
+}
+
+function jumpToDirectorFloor(floor: number) {
+  try {
+    const doc = window.parent?.document;
+    const mes = doc?.querySelector(`#chat .mes[mesid="${floor}"]`) as HTMLElement | null;
+    if (!mes) return;
+    mes.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    mes.classList.remove('dyt-mes-flash');
+    void mes.offsetWidth;
+    mes.classList.add('dyt-mes-flash');
+    window.setTimeout(() => mes.classList.remove('dyt-mes-flash'), 1250);
+  } catch {
+    /* ignore */
+  }
+}
+
+function isDirectorVoiceUrlPlaying(playUrl: string): boolean {
+  return !!playUrl && !!activeVoicePlayback && activeVoicePlayback.url === playUrl;
+}
+
+/** 手动重审/重拍: 清去重键并把该楼重新排入导演队列 (不传 floor 时取当前聊天最新一条非用户楼层) */
+function manualReviewFloor(floor?: number) {
+  try {
+    const chatId = SillyTavern.getCurrentChatId();
+    if (!chatId) {
+      toastr.warn('拿不到聊天 ID，无法重审', TAG);
+      return;
+    }
+    let targetFloor = typeof floor === 'number' && Number.isFinite(floor) ? Math.floor(floor) : NaN;
+    if (!Number.isFinite(targetFloor)) {
+      const lastId = getLastMessageId();
+      const all = getChatMessages(`0-${lastId}`);
+      for (let i = all.length - 1; i >= 0; i--) {
+        const msg = all[i] as any;
+        if (!msg) continue;
+        const isUser = msg.is_user === true || msg.role === 'user';
+        if (!isUser) {
+          targetFloor = Number(msg.message_id);
+          break;
+        }
+      }
+    }
+    if (!Number.isFinite(targetFloor) || targetFloor < 0) {
+      toastr.info('当前聊天没有可重审的楼层', TAG);
+      return;
+    }
+    const msg = getChatMessages(targetFloor, { include_swipes: true })[0];
+    if (!msg) {
+      toastr.warn(`找不到第 ${targetFloor} 楼`, TAG);
+      return;
+    }
+    const swipeId = msg.swipe_id ?? 0;
+    handled.delete(`${chatId}:${targetFloor}:${swipeId}`);
+    toastr.info(`已请导演重新审阅第 ${targetFloor} 楼…`, TAG);
+    queue = queue
+      .then(() => errorCatched(handleFloor)(targetFloor, chatId, { forceManual: true }))
+      .catch(error => {
+        console.error(`${TAG}重审队列异常:`, error);
+        toastr.error(String(error).slice(0, 200), `${TAG}出错`);
+      });
+  } catch (error) {
+    console.warn(`${TAG}重审楼层失败:`, error);
+    toastr.error(String((error as Error)?.message ?? error).slice(0, 200), TAG);
+  }
+}
+
+const directorWorkbenchBridge: DirectorWorkbenchBridge = {
+  getConfig: () => getDirectorConfig(),
+  updateConfig: patch => updateConfig(patch),
+  getEnvironmentInfo: () => {
+    const sessionPrefix = getSessionPrefix();
+    return { isDev: sessionPrefix === 'dyt-dev-', sessionPrefix, localSvcOrigin: LOCAL_SVC_ORIGIN };
+  },
+  getWorkbenchUiPrefs: () => getWorkbenchUiPrefs(),
+  saveWorkbenchUiPrefs: prefs => saveWorkbenchUiPrefs(prefs),
+  getPendingCount: () => activeShootingFloors.size,
+  getCurrentBgm: () => getWorkbenchCurrentBgm(),
+  stopBgm: () => stopWorkbenchBgm(),
+  getCurrentPalette: () => getCurrentPaletteInfo(),
+  clearCurrentPalette: () => clearCurrentPaletteInfo(),
+  getChatTimeline: () => buildDirectorTimeline(),
+  selectFloorShot: (floor, nextIdx) => selectFloorShotFromWorkbench(floor, nextIdx),
+  removeFloorShot: floor => removeFloorShotFromWorkbench(floor),
+  toggleVoicePlay: (playUrl, btnEl, playingClass) => toggleDirectorVoiceAudio(playUrl, btnEl, playingClass),
+  isVoiceUrlPlaying: playUrl => isDirectorVoiceUrlPlaying(playUrl),
+  jumpToFloor: floor => jumpToDirectorFloor(floor),
+  reviewFloor: floor => manualReviewFloor(floor),
+  subscribe: listener => {
+    workbenchListeners.add(listener);
+    return () => {
+      workbenchListeners.delete(listener);
+    };
+  },
+  subscribeVoice: listener => {
+    workbenchVoiceListeners.add(listener);
+    return () => {
+      workbenchVoiceListeners.delete(listener);
+    };
+  },
+};
+
 $(() => {
   beacon('loaded');
   loadActionLog();
+  let directorUi: { destroy: () => void; openWorkbench: () => void } | null = null;
+  try {
+    directorUi = mountDirectorUi(directorWorkbenchBridge);
+  } catch (error) {
+    console.warn(`${TAG}工作台 UI 挂载失败:`, error);
+  }
   eventOn(tavern_events.MESSAGE_RECEIVED, (message_id: number, type: string) => enqueueFloor(message_id, type));
   // 阶段 3: 楼层被切走/删除/编辑 → 该楼未完成动作作废
   eventOn(tavern_events.MESSAGE_SWIPED, (message_id: number) => {
@@ -1242,9 +3632,30 @@ $(() => {
       voidActionsFor(chat_id, message_id, '楼层编辑');
     }
   });
-  console.info(`${TAG}已加载 (阶段 1+3+只读工具), 监听新楼中 (桥: ${BRIDGE_URL})`);
-  toastr.success('导演出勤, 剧情到了就叫!', TAG);
+  const scheduleRestore = () => {
+    setTimeout(() => restoreFloorShotsForCurrentChat(), 800);
+    setTimeout(() => restoreFloorShotsForCurrentChat(), 2500);
+    setTimeout(() => restoreFloorShotsForCurrentChat(), 5000);
+  };
+  eventOn(tavern_events.CHAT_CHANGED, () => {
+    // 切换聊天: 清空本聊天语音内存缓存并停掉在播语音, 防止串台
+    floorVoiceMap.clear();
+    stopActiveVoicePlayback();
+    notifyWorkbench();
+    scheduleRestore();
+  });
+  scheduleRestore();
+  console.info(`${TAG}已加载 (阶段 1+3+只读工具), 会话前缀=${getSessionPrefix()}, 监听新楼中 (桥: ${BRIDGE_URL})`);
+  if (getDirectorConfig().debug_toast) {
+    toastr.success(`导演出勤 (${getSessionPrefix() === 'dyt-dev-' ? '8000开发' : '正式'}), 剧情到了就叫!`, TAG);
+  }
   $(window).on('pagehide', () => {
+    try {
+      directorUi?.destroy();
+    } catch {
+      /* ignore */
+    }
+    directorUi = null;
     console.info(`${TAG}脚本卸载`);
   });
 });

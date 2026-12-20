@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-19",
+  "note": "Gabby 招牌色卡库：导演台调 /api/sakuga-palette 时优先按场景氛围匹配本库，未命中再实时从 Sakugabooru 抽取；随时可增删或调 POST /api/palettes/save 收藏新色卡。",
+  "palettes": [
+    {
+      "id": "autumn_night_clean",
+      "name": "秋夜路灯·清透蓝紫暖金（已验收冠军）",
+      "moods": ["夜晚", "秋夜", "路灯", "街边", "夜景", "夜风", "夜色", "晚上", "晚风", "night", "street"],
+      "hex_colors": ["#2B3E6B", "#4F6BA3", "#182038", "#FBE29D", "#F4CFC2", "#7A98CE", "#D94B4B"],
+      "style_note": "暗部使用清澈深蓝紫绝不用浑浊黑褐色，暖金路灯逆光边缘透亮，背景干净虚化",
+      "provenance": { "source": "curated_verified_20261219" }
+    },
+    {
+      "id": "sunny_sky_shinkai",
+      "name": "新海诚式·高透明晴空正午",
+      "moods": ["正午", "晴天", "烈日", "晴空", "阳光", "夏日", "白天", "天空", "day", "summer", "sky"],
+      "hex_colors": ["#7CB6E8", "#8AA0E3", "#1B2752", "#F6D98D", "#E0A28B", "#B3D8F2", "#F07F5A"],
+      "style_note": "高透明天空光影，蓝青大面积基调配暖色高光，逆光边缘透亮，青春通透",
+      "provenance": { "source": "curated_shinkai_sky" }
+    },
+    {
+      "id": "summer_film_day",
+      "name": "日系剧场版·通透暖阳日常",
+      "moods": ["午后", "日常", "约会", "奶茶店", "逛街", "校园", "清透", "明亮", "清新", "date"],
+      "hex_colors": ["#F4EBD9", "#6DA7C7", "#262B44", "#FFF4C2", "#F2C8B2", "#9BBCE0", "#D94336"],
+      "style_note": "受光面明快通透，阴影面带柔和冷青紫反光，光晕轻盈自然",
+      "provenance": { "source": "curated_summer_film" }
+    },
+    {
+      "id": "sakuga_114428_warm",
+      "name": "Sakugabooru #114428·黄昏暖绿金",
+      "moods": ["黄昏", "傍晚", "日落", "树荫", "公园", "河畔", "温柔", "惬意", "夕阳", "dusk", "sunset"],
+      "hex_colors": ["#E1AB5C", "#8AD19E", "#774F36", "#E3BD6C", "#F2D79F", "#8FA26C", "#7CC99C"],
+      "style_note": "柔和暖金与青绿交织，温柔抒情的光影过渡",
+      "provenance": { "post_id": 114428, "post_url": "https://www.sakugabooru.com/post/show/114428", "source": "sakugabooru" }
+    },
+    {
+      "id": "rainy_neon_cool",
+      "name": "雨夜冷蓝·清透窗边霓虹",
+      "moods": ["雨夜", "下雨", "雨", "深夜", "窗边", "冷战", "克制", "霓虹", "rain", "neon"],
+      "hex_colors": ["#1F3354", "#4A739E", "#121A2E", "#A8D8F0", "#EED0C6", "#6A90BD", "#E85D75"],
+      "style_note": "冷蓝雨夜基调配清透玻璃水光与克制霓虹点缀，暗部洁净不浑浊",
+      "provenance": { "source": "curated_rainy_neon" }
+    },
+    {
+      "id": "indoor_warm_cozy",
+      "name": "室内暖光·咖啡馆与居家柔光",
+      "moods": ["室内", "咖啡馆", "吧台", "家居", "睡前", "餐厅", "温暖", "灯光", "室内暖光", "厨房", "客厅", "宵夜", "indoor", "cozy"],
+      "hex_colors": ["#E8C59B", "#B88B6A", "#2C2333", "#FFF0C8", "#F4D2C2", "#D6A87C", "#C85A4B"],
+      "style_note": "柔和暖黄室内灯光与干净暗紫阴影，人物皮肤通透温暖",
+      "provenance": { "source": "curated_indoor_warm" }
+    },
+    {
+      "id": "morning_mist_fresh",
+      "name": "清晨微光·薄雾淡金青",
+      "moods": ["清晨", "早晨", "早上", "晨光", "醒来", "薄雾", "早安", "微凉", "morning", "dawn"],
+      "hex_colors": ["#C7DFF2", "#9ABCE0", "#293954", "#FFF5D6", "#F6D9CC", "#D8EAF7", "#E88C7D"],
+      "style_note": "通透淡青晨雾配清浅暖白晨光，空气感极强，清新洁净",
+      "provenance": { "source": "curated_morning_mist" }
+    },
+    {
+      "id": "suspense_crimson_teal",
+      "name": "悬疑冷青·暗红张力夜色",
+      "moods": ["鬼屋", "惊悚", "悬疑", "危机", "对峙", "阴森", "压迫", "暗红", "密室", "conflict", "horror", "dark"],
+      "hex_colors": ["#1D3A47", "#3A6475", "#111924", "#E6B89C", "#EED2C7", "#538496", "#C93B4B"],
+      "style_note": "清冷青绿暗部配锐利暗红点缀光，紧张有电影感但绝不浑浊发脏",
+      "provenance": { "source": "curated_suspense_teal" }
+    }
+  ]
+}

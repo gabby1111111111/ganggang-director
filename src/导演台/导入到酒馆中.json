@@ -1,7 +1,7 @@
 {
   "id": "8f2d3a10-5c47-4b6e-9a21-d3f7c8e4b902",
   "name": "杠杠の导演台",
-  "content": "import 'http://localhost:5500/dist/导演台/index.js'",
-  "info": "阶段 0: 监听新楼, POST 给本机 ST-bridge (DSH 导演 Agent), console 打印读后感.\n需要先启动: 1) node tools/dev_server.mjs  2) DSH + ST-bridge (43121)",
+  "content": "const __dytHost = (window.parent?.location?.hostname || location.hostname || 'localhost');\nimport(`http://${__dytHost}:5500/dist/导演台/index.js`);",
+  "info": "杠杠の导演台 v1.0：监听新楼交由 DSH 导演 Agent 自动驱动 3 机位配图、网易云歌单配乐、角色短台词语音提示音与导演工作台。\n支持电脑 (localhost/127.0.0.1) 与手机局域网 (192.168.x.x) 自动动态加载 5500 本地代理。",
   "buttons": []
 }
