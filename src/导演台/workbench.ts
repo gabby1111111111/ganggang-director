@@ -38,7 +38,7 @@ export interface DirectorWorkbenchBridge {
   getWorkbenchUiPrefs(): DirectorWorkbenchUiPrefs;
   saveWorkbenchUiPrefs(prefs: DirectorWorkbenchUiPrefs): void;
   getPendingCount(): number;
-  getCurrentBgm(): { title: string; artist: string } | null;
+  getCurrentBgm(): { title: string; artist: string; pending?: boolean } | null;
   stopBgm(): void;
   getCurrentPalette(): { id: string; name: string; colors: string[] } | null;
   clearCurrentPalette(): void;
@@ -1194,7 +1194,7 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
     }
     if (!settingsContent) return;
     let palette: { id: string; name: string; colors: string[] } | null = null;
-    let bgm: { title: string; artist: string } | null = null;
+    let bgm: { title: string; artist: string; pending?: boolean } | null = null;
     try {
       palette = bridge.getCurrentPalette();
       bgm = bridge.getCurrentBgm();
@@ -1246,7 +1246,7 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
       `<button type="button" class="dyt-settings__mini-btn" data-dyt-action="repick-palette" title="清除当前色卡，下幕出图自动重抽"${palette ? '' : ' disabled'}>重抽色卡</button>` +
       `</div>` +
       `<div class="dyt-settings__status-row">` +
-      `<div class="dyt-settings__palette-info"><span class="dyt-settings__label">在播配乐</span>${bgmHtml}</div>` +
+      `<div class="dyt-settings__palette-info"><span class="dyt-settings__label">${bgm?.pending ? '正在搜曲' : '在播配乐'}</span>${bgmHtml}</div>` +
       (bgm ? `<button type="button" class="dyt-settings__mini-btn" data-dyt-action="stop-bgm">暂停配乐</button>` : '') +
       `</div>` +
       `</div>` +
@@ -1450,7 +1450,7 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
     };
     let timeline: DirectorTimelineItem[] = [];
     let palette: { id: string; name: string; colors: string[] } | null = null;
-    let bgm: { title: string; artist: string } | null = null;
+    let bgm: { title: string; artist: string; pending?: boolean } | null = null;
     try {
       cfg = bridge.getConfig();
       timeline = bridge.getChatTimeline();
@@ -1481,7 +1481,7 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
       const bgmTitle = [bgm.title, bgm.artist].filter(Boolean).join(' · ');
       liveParts.push(
         `<div class="dyt-wb__live-group">` +
-          `<span class="dyt-wb__live-name" title="${escapeHtml(bgmTitle)}">♪ ${escapeHtml(bgmTitle)}</span>` +
+          `<span class="dyt-wb__live-name" title="${escapeHtml(bgmTitle)}">${bgm.pending ? '正在搜曲：' : '♪ '}${escapeHtml(bgmTitle)}</span>` +
           `<button type="button" class="dyt-wb__mini-icon" data-dyt-wb="stop-bgm" title="暂停配乐" aria-label="暂停配乐">⏸</button>` +
           `</div>`,
       );

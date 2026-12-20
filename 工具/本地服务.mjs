@@ -1,25 +1,8 @@
 #!/usr/bin/env node
 /**
- * 嘎嘎导演台 · 本地素材服务（零依赖，只用 Node 内置模块）
- *
- * 一个端口（默认 5500）同时提供两棵树：
- *   /         → E:\ganggang-director        （酒馆脚本 dist、文档、源码；酒馆助手从这里加载 dist/导演台/index.js）
- *   /assets/  → E:\gabby-image-assets        （只读：衣柜/角色库图片 + 两份 catalog 派生的 JSON）
- *
- * 另外两个动态端点（读 CSV 现算，按 mtime + size 缓存）：
- *   /assets/wardrobe.json    衣柜目录（count = 641）
- *   /assets/characters.json  角色库目录（count = 9）
- *
- * 用法：
- *   node 工具\本地服务.mjs            # 默认 5500
- *   PORT=5501 node 工具\本地服务.mjs  # 换端口（Windows: set PORT=5501 && node ...）
- *
- * 环境变量：
- *   PORT              默认 5500
- *   HOST              默认 127.0.0.1（要让别的机器/手机访问改成 0.0.0.0）
- *   GABBY_ASSETS_DIR  默认 E:\gabby-image-assets
- *
- * 约束：本服务对 /assets/ 严格只读，不写 E:\gabby-image-assets 里任何文件。
+ * 导演台本地服务：从仓库提供脚本，并只读提供显式配置的素材。
+ * 用法：node 工具/本地服务.mjs
+ * 默认只绑定回环。环境变量及迁移方式见「本地服务配置.md」。
  */
 
 import { execFile } from 'node:child_process';
@@ -41,27 +24,27 @@ const execFileAsync = promisify(execFile);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** 仓库根 = 本文件所在目录（工具/）的上一级 */
 const WORKSPACE = path.resolve(HERE, '..');
-const ASSETS_ROOT = path.resolve(process.env.GABBY_ASSETS_DIR || 'E:\\gabby-image-assets');
+const ASSETS_ROOT = path.resolve(process.env.DIRECTOR_ASSETS_DIR || process.env.GABBY_ASSETS_DIR || path.join(WORKSPACE, 'assets'));
 
 const PORT = Number(process.env.PORT || 5500);
 const HOST = (process.env.HOST || '127.0.0.1').trim();
-const BRIDGE_UPSTREAM = process.env.BRIDGE_UPSTREAM || 'http://127.0.0.1:43121/v1/chat/completions';
+const BRIDGE_UPSTREAM = process.env.BRIDGE_UPSTREAM?.trim() || '';
 
 const WARDROBE_CSV = path.join(ASSETS_ROOT, 'skills', '衣柜', 'references', 'catalog.csv');
 const CHARACTERS_CSV = path.join(ASSETS_ROOT, 'skills', '角色库', 'references', 'catalog.csv');
 const STYLES_CSV = path.join(ASSETS_ROOT, 'skills', '画风库', 'references', 'catalog.csv');
-const KEYS_JSON = path.join(ASSETS_ROOT, 'tools', '.keys.json');
+const IMAGE_API_KEY_FILE = process.env.IMAGE_API_KEY_FILE?.trim() || '';
 const PALETTES_JSON = path.join(HERE, 'palettes.json');
 const BGM_PLAYLISTS_JSON = path.join(HERE, 'bgm-playlists.json');
 const VOICES_JSON = path.join(HERE, 'voices.json');
-const ST_PLAY_SETTINGS = process.env.ST_VOICE_SETTINGS || 'E:\\SillyTavern-play\\data\\default-user\\settings.json';
-const POSE_ROOT = process.env.POSE_ROOT || 'E:\\ai-pose-gallery-zh\\skills';
+const ST_VOICE_SETTINGS = process.env.ST_VOICE_SETTINGS?.trim() || '';
+const POSE_ROOT = path.resolve(process.env.POSE_ROOT || path.join(ASSETS_ROOT, 'poses'));
 const POSE_URL_BASE = 'https://paipiange.github.io/ai-pose-gallery-zh/img/';
 const OUT_DIRECTOR_DIR = path.join(WORKSPACE, 'out', 'director');
 const OUT_TTS_DIR = path.join(OUT_DIRECTOR_DIR, 'tts');
-const IMAGE_API_BASE = process.env.IMAGE_API_BASE || 'http://127.0.0.1:3000';
-const IMAGE_MODEL = process.env.IMAGE_MODEL || 'gpt-image-2.6';
-const JUDGE_MODEL = process.env.JUDGE_MODEL || 'gpt-6-mini';
+const IMAGE_API_BASE = (process.env.IMAGE_API_BASE?.trim() || '').replace(/\/+$/, '');
+const IMAGE_MODEL = process.env.IMAGE_MODEL?.trim() || '';
+const JUDGE_MODEL = process.env.JUDGE_MODEL?.trim() || '';
 const IMAGE_TIMEOUT_MS = 300_000;
 
 const OUT_FIT_BASE = `http://localhost:${PORT}/assets/img/outfits/`;
@@ -468,7 +451,10 @@ async function fileToDataUrl(filePath) {
 }
 
 async function readLocalImageKey() {
-  const raw = await fsp.readFile(KEYS_JSON, 'utf8');
+  const envKey = process.env.IMAGE_API_KEY?.trim();
+  if (envKey) return envKey;
+  if (!IMAGE_API_KEY_FILE) throw new Error('missing_local_key');
+  const raw = await fsp.readFile(IMAGE_API_KEY_FILE, 'utf8');
   const parsed = JSON.parse(raw);
   const key = String(parsed?.local ?? '').trim();
   if (!key) throw new Error('missing_local_key');
@@ -869,7 +855,7 @@ async function handleGenerateImage(req, res, isDryQuery) {
     console.warn(`${LOG_PREFIX} 解析服装参考图跳过:`, error?.message ?? error);
   }
 
-  // 可选姿势与镜头参考图 (来自 E:\ai-pose-gallery-zh, 直接走在线 URL, 总参考图严格 <= 3 张)
+  // 可选姿势与镜头参考图；参考图总数不得超过 3 张。
   if (poseIdInput && refs.length < 3) {
     try {
       const pose = await findPoseById(poseIdInput);
@@ -1137,13 +1123,9 @@ const BGM_CACHE_TTL_MS = 30 * 60 * 1000;
 const playlistTracksCache = new Map(); // playlistId -> { at, name, tracks }
 const PLAYLIST_CACHE_TTL_MS = 2 * 60 * 60 * 1000;
 const LOCAL_BGM_DIR = path.join(WORKSPACE, 'out', 'bgm');
-/** ChKSz API 主力音乐源: Key 仅从环境变量或本机桌面文件读取，绝不入库/绝不打印/绝不返回前端 */
+/** ChKSz API 主力音乐源: Key 只从环境变量或显式指定的文件读取，绝不入库/绝不打印/绝不返回前端 */
 const CHKSZ_BASE = 'https://api.chksz.com';
-const CHKSZ_KEY_FILES = [
-  process.env.CHKSZ_KEY_FILE || '',
-  path.join(os.homedir(), 'Desktop', 'ChKSz API .txt'),
-  path.join(ASSETS_ROOT, 'tools', '.keys.json'),
-].filter(Boolean);
+const CHKSZ_KEY_FILES = [process.env.CHKSZ_KEY_FILE?.trim()].filter(Boolean);
 
 async function readChkszApiKey() {
   const envKey = String(process.env.CHKSZ_API_KEY || '').trim();
@@ -1445,7 +1427,7 @@ async function buildJudgeStripDataUrl(absPaths) {
   return null;
 }
 
-/** 3 机位自动视觉裁判: 调本机 :3000 多模态模型给多张候选打分，一票否决多手指/肢体穿帮，选出冠军索引 */
+/** 三机位视觉裁判：通过已配置的多模态服务选出候选。 */
 async function handleJudgeShots(req, res) {
   let body;
   try {
@@ -1612,7 +1594,8 @@ async function readDoubaoCreds() {
     };
   }
   try {
-    const raw = await fsp.readFile(ST_PLAY_SETTINGS, 'utf8');
+    if (!ST_VOICE_SETTINGS) return null;
+    const raw = await fsp.readFile(ST_VOICE_SETTINGS, 'utf8');
     const d = JSON.parse(raw);
     const scripts = d?.extension_settings?.tavern_helper?.script?.scripts || [];
     let found = null;
@@ -1692,11 +1675,12 @@ async function handleTtsSpeak(req, res) {
 
   const { voiceId, characterId } = await resolveVoiceForCharacter(character);
   try {
+    const requestId = crypto.randomUUID();
     const reqHeaders = creds.apiKey
       ? {
           'X-Api-Key': creds.apiKey,
           'X-Api-Resource-Id': creds.resourceId,
-          'X-Api-Request-Id': crypto.randomUUID(),
+          'X-Api-Request-Id': requestId,
           'Content-Type': 'application/json',
           Accept: 'application/json',
         }
@@ -1743,8 +1727,9 @@ async function handleTtsSpeak(req, res) {
     const now = new Date();
     const pad = n => String(n).padStart(2, '0');
     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-    const filename = `${stamp}_f${floorNum}_s${swipeNum}.mp3`;
-    await fsp.writeFile(path.join(OUT_TTS_DIR, filename), mp3Buf);
+    // 同楼同 swipe 可在同一秒产生多句台词；每条已返回的 URL 都必须始终指向最初的音频。
+    const filename = `${stamp}_f${floorNum}_s${swipeNum}_${requestId}.mp3`;
+    await fsp.writeFile(path.join(OUT_TTS_DIR, filename), mp3Buf, { flag: 'wx' });
     const reqHost = String(req.headers?.host || `localhost:${PORT}`);
     const audioUrl = `http://${reqHost}/out/director/tts/${encodeURIComponent(filename)}`;
     const elapsedMs = Date.now() - startedAt;
@@ -1756,8 +1741,12 @@ async function handleTtsSpeak(req, res) {
   }
 }
 
-/** 本机 ST-bridge 反代: 手机局域网通过 5500/api/bridge 转发到本机 127.0.0.1:43121，无需暴露 43121 端口 */
+/** 转发到显式配置的导演桥；没有配置时不发网络请求。 */
 async function handleBridgeProxy(req, res) {
+  if (!BRIDGE_UPSTREAM) {
+    sendJson(res, 503, { ok: false, error: 'bridge_not_configured' });
+    return;
+  }
   let rawBody = '';
   try {
     const chunks = [];
@@ -1818,11 +1807,19 @@ async function handle(req, res) {
   if (req.method === 'POST' && pathname === '/api/generate-image') {
     const params = new URLSearchParams(queryStr);
     const isDryQuery = params.get('dry') === '1' || params.get('dry') === 'true';
+    if (!isDryQuery && (!IMAGE_API_BASE || !IMAGE_MODEL)) {
+      sendJson(res, 503, { ok: false, error: 'image_service_not_configured' });
+      return;
+    }
     await handleGenerateImage(req, res, isDryQuery);
     return;
   }
 
   if (req.method === 'POST' && pathname === '/api/judge-shots') {
+    if (!IMAGE_API_BASE || !JUDGE_MODEL) {
+      sendJson(res, 503, { ok: false, error: 'judge_service_not_configured' });
+      return;
+    }
     await handleJudgeShots(req, res);
     return;
   }
@@ -1927,7 +1924,6 @@ async function handle(req, res) {
     if (rel === '/' || rel === '') {
       sendJson(res, 200, {
         ok: true,
-        assets_root: ASSETS_ROOT,
         endpoints: ['/assets/wardrobe.json', '/assets/characters.json', '/assets/img/outfits/<file>.jpg', '/assets/img/characters/<角色>/四视图.png'],
       });
       return;
@@ -1970,7 +1966,7 @@ function preflight() {
   if (!fs.existsSync(path.join(WORKSPACE, 'dist', '导演台', 'index.js'))) {
     problems.push('没找到 dist\\导演台\\index.js —— 请先在仓库根跑 pnpm build（酒馆脚本靠它加载）');
   }
-  if (!fs.existsSync(ASSETS_ROOT)) problems.push(`素材目录不存在：${ASSETS_ROOT}（可用 GABBY_ASSETS_DIR 指定）`);
+  if (!fs.existsSync(ASSETS_ROOT)) problems.push(`素材目录不存在：${ASSETS_ROOT}（可用 DIRECTOR_ASSETS_DIR 指定）`);
   for (const csv of [WARDROBE_CSV, CHARACTERS_CSV]) {
     if (!fs.existsSync(csv)) problems.push(`缺少目录文件：${csv}`);
   }

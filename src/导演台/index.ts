@@ -183,6 +183,7 @@ function getActiveTools() {
 function updateConfig(patch: Partial<DirectorConfig>): DirectorConfig {
   const next = { ...getDirectorConfig(), ...patch };
   insertOrAssignVariables({ [DIRECTOR_CONFIG_KEY]: next }, { type: 'script', script_id: getScriptId() });
+  if (patch.bgm_enabled === false) pendingBgm = null;
   console.info(`${TAG}配置已更新:`, next);
   notifyWorkbench();
   return next;
@@ -201,7 +202,11 @@ const CHAT_SHOTS_INDEX_KEY = '导演台楼层剧照索引';
 const CHAT_VOICES_INDEX_KEY = '导演台楼层语音索引';
 const GALLERY_FOLDER_NAME = 'ganggang-director-shots';
 /** 正在后台出图的楼层集合 (供悬浮球角标显示在途拍摄数) */
-const activeShootingFloors = new Set<number>();
+type ShotSelection = { idx: number; userPicked?: boolean; judgeReason?: string };
+const activeShootingFloors = new Map<string, { id: string; cancelled: boolean; selection: ShotSelection }>();
+const shotFloorKey = (chatId: string, floor: number) => JSON.stringify([chatId, floor]);
+// getRandomValues 也适用于局域网 HTTP；同楼、同机位、同文件名的重拍必须有独立身份。
+const newShotGeneration = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('');
 
 /** 6 种电影机位硬轮换池 (吸收 director-camera 情绪→机位映射 + shot-director 具体空间遮挡语法) */
 const CAMERA_POOL = [
@@ -653,11 +658,15 @@ async function postChat(messages: ChatMessage[], host_session: DshSession, tools
  * 失败重试: 协议要求复用同一 request_id 与相同请求内容, 因此在原地重试而非换 ID.
  * 只重试网络类错误 (fetch/超时) 与 5xx; 4xx (如 409 幂等冲突) 重试必然复现, 直接抛出.
  */
-async function postChatWithRetry(messages: ChatMessage[], host_session: DshSession, tools?: typeof TOOLS): Promise<BridgeResponse> {
+async function postChatWithRetry(
+  messages: ChatMessage[], host_session: DshSession, tools: typeof TOOLS | undefined, sourceIsCurrent: () => boolean,
+): Promise<BridgeResponse | null> {
   for (let attempt = 1; attempt <= MAX_RETRY; attempt++) {
+    if (!sourceIsCurrent()) return null;
     try {
       return await postChat(messages, host_session, tools);
     } catch (error) {
+      if (!sourceIsCurrent()) return null;
       const status = (error as Error & { status?: number }).status;
       const retryable = status === undefined || status >= 500;
       if (attempt === MAX_RETRY || !retryable) {
@@ -675,7 +684,9 @@ async function postChatWithRetry(messages: ChatMessage[], host_session: DshSessi
  * 查询类工具 await 真实结果; 演出类工具阶段 1 假执行. 回填用新 request_id (`-rN` 后缀), 重试复用同一 request_id.
  * 最后一轮不再提供工具并明确告知轮数用尽, 逼导演直接给结论.
  */
-async function runDirectorRound(dyt_chat_id: string, base_request_id: string, messages: ChatMessage[]) {
+async function runDirectorRound(
+  dyt_chat_id: string, base_request_id: string, messages: ChatMessage[], sourceIsCurrent: () => boolean,
+) {
   let session_id: string | undefined;
   const boundChatId = dyt_chat_id.replace(/^dyt-(?:dev-)?/, '');
   resetDebugTrace();
@@ -694,7 +705,8 @@ async function runDirectorRound(dyt_chat_id: string, base_request_id: string, me
         ...(session_id ? { session_id } : {}),
       };
       const activeTools = isLastRound ? undefined : getActiveTools();
-      const resp = await postChatWithRetry(messages, host_session, activeTools);
+      const resp = await postChatWithRetry(messages, host_session, activeTools, sourceIsCurrent);
+      if (!resp || !sourceIsCurrent()) return false;
       session_id = resp.bridge?.session_id ?? resp.host_session?.session_id ?? session_id;
 
       const choice = resp.choices?.[0]?.message;
@@ -705,6 +717,8 @@ async function runDirectorRound(dyt_chat_id: string, base_request_id: string, me
       if (choice.tool_calls?.length) {
         messages.push(choice);
         for (const call of choice.tool_calls) {
+          // 同批前一个查询也可能 await；旧剧情不得登记动作或触发媒体。
+          if (!sourceIsCurrent()) return false;
           beacon(`tool ${base_request_id} ${call.function.name}`);
           const actionKey = `${dyt_chat_id}:${base_request_id}:${call.function.name}`;
           // 仅演出类工具登记动作 (查询类/ nothing 不登记); 提前登记以便异步出图回调核对是否已被重 roll 作废
@@ -729,12 +743,13 @@ async function runDirectorRound(dyt_chat_id: string, base_request_id: string, me
 
       console.info(`${TAG}导演: ${choice.content ?? '(空回复)'}`);
       beacon(`done ${base_request_id} ${(choice.content ?? '').slice(0, 80).replace(/\s+/g, ' ')}`);
-      return;
+      return true;
     }
     // 正常情况下最后一轮不给工具, 不会走到这里; 兜底提示
     recordDebugFailure({ code: 'max_rounds', message: `导演回合超过 ${MAX_ROUNDS} 轮` });
     console.warn(`${TAG}导演回合超过 ${MAX_ROUNDS} 轮, 放弃等待`);
     toastr.warn(`导演回合超过 ${MAX_ROUNDS} 轮, 放弃等待`, TAG);
+    return true;
   } catch (error) {
     recordDebugFailure(error);
     throw error;
@@ -1034,6 +1049,7 @@ interface MultiCameraShot {
 }
 
 interface PersistedFloorShot {
+  generationId?: string; // 兼容旧索引，在首次操作时写入
   floor: number;
   swipe: number;
   subject: string;
@@ -1091,7 +1107,6 @@ async function uploadShotToTavernGallery(shot: MultiCameraShot): Promise<string>
     const rawPath = String(data?.path ?? '').trim();
     if (!rawPath) return '';
     const relUrl = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
-    shot.galleryUrl = relUrl;
     beacon(`gallery_ok ${fname} -> ${relUrl}`);
     return relUrl;
   } catch (error) {
@@ -1104,7 +1119,16 @@ function savePersistedFloorShot(boundChatId: string, entry: PersistedFloorShot) 
   try {
     const cur = readChatScopedVar<Record<string, PersistedFloorShot>>(CHAT_SHOTS_INDEX_KEY, boundChatId) ?? {};
     const next: Record<string, PersistedFloorShot> = { ...(cur && typeof cur === 'object' ? cur : {}) };
-    next[`${entry.floor}:${entry.swipe}`] = entry;
+    const key = `${entry.floor}:${entry.swipe}`;
+    const oldEntry = next[key];
+    // 拍摄收尾或内嵌卡片可能持有旧快照；不可抹掉同代其他机位已归档的 URL。
+    next[key] = !entry.generationId || oldEntry?.generationId !== entry.generationId ? entry : {
+      ...entry,
+      shots: entry.shots.map((shot, i) => {
+        const old = oldEntry.shots?.[i];
+        return !shot.galleryUrl && old?.galleryUrl && sameGalleryShot(old, shot) ? { ...shot, galleryUrl: old.galleryUrl } : shot;
+      }),
+    };
     // 只保留最近 80 幕防变量膨胀
     const keys = Object.keys(next);
     if (keys.length > 80) {
@@ -1120,8 +1144,39 @@ function savePersistedFloorShot(boundChatId: string, entry: PersistedFloorShot) 
   }
 }
 
+function sameGalleryShot(a: MultiCameraShot, b: MultiCameraShot) {
+  return a.camId === b.camId && a.imageUrl === b.imageUrl && a.filename === b.filename;
+}
+
+// 上传回包只能补同一代同一张图的 URL，不能重新创建记录、改变选择或重画卡片。
+async function archiveFloorShot(chatId: string, floor: number, swipe: number, generationId: string, idx: number, shot: MultiCameraShot) {
+  const galleryUrl = await uploadShotToTavernGallery(shot);
+  if (!galleryUrl || !chatBoundOk(chatId) || getLiveFloorSwipe(floor) !== swipe) return;
+  const job = activeShootingFloors.get(shotFloorKey(chatId, floor));
+  if (job && (job.cancelled || job.id !== generationId)) return;
+  const entry = readChatScopedVar<Record<string, PersistedFloorShot>>(CHAT_SHOTS_INDEX_KEY, chatId)?.[`${floor}:${swipe}`];
+  if (!entry || entry.generationId !== generationId) return;
+  const original = entry.shots?.[idx];
+  if (!original || !sameGalleryShot(original, shot)) return;
+  if (!original.galleryUrl) {
+    const shots = entry.shots.slice();
+    shots[idx] = { ...original, galleryUrl };
+    savePersistedFloorShot(chatId, { ...entry, shots });
+  }
+  // 仅让还在看的这张图换用持久地址；不干扰撤图按钮与语音叠层。
+  const card = window.parent?.document.querySelector<HTMLElement>(`#chat .mes[mesid="${floor}"] .dyt-image-card`);
+  const img = card?.querySelector<HTMLImageElement>('img.dyt-inline-img');
+  if (!card || !img || entry.activeIdx !== idx || card.dataset.shotGeneration !== generationId || img.getAttribute('src') !== resolveDirectorMediaUrl(shot.imageUrl)) return;
+  const url = resolveDirectorMediaUrl(original.galleryUrl || galleryUrl);
+  if (!url) return;
+  img.src = url;
+  card.querySelectorAll<HTMLAnchorElement>('.dyt-media a[href]').forEach(a => { a.href = url; });
+}
+
 function deletePersistedFloorShot(chatId: string, floor: number) {
   try {
+    const job = activeShootingFloors.get(shotFloorKey(chatId, floor));
+    if (job) job.cancelled = true;
     const cur = readChatScopedVar<Record<string, PersistedFloorShot>>(CHAT_SHOTS_INDEX_KEY, chatId);
     if (!cur || typeof cur !== 'object') return;
     let changed = false;
@@ -1374,8 +1429,8 @@ function renderMultiShotCard(
   shots: MultiCameraShot[],
   totalCams: number,
   doneCount: number,
-  activeIdxRef: { idx: number; userPicked?: boolean; judgeReason?: string },
-  persistCtx?: { chatId: string; swipe: number },
+  activeIdxRef: ShotSelection,
+  persistCtx?: { chatId: string; swipe: number; generationId: string },
 ) {
   if (!shots.length) return;
   const idx = Math.max(0, Math.min(activeIdxRef.idx, shots.length - 1));
@@ -1433,9 +1488,16 @@ function renderMultiShotCard(
     // 每次渲染 (首次 / 出图更新 / 切机位 / 页面刷新恢复) 后都把本楼语音叠回图片左下角
     mountVoiceOverlayIntoCard(card, floor);
     if (card.dataset.actionKey !== actionKey) return;
+    if (persistCtx) card.dataset.shotGeneration = persistCtx.generationId;
     const persistFloorShot = () => {
       if (!persistCtx) return;
+      const job = activeShootingFloors.get(shotFloorKey(persistCtx.chatId, floor));
+      if (job?.id === persistCtx.generationId) {
+        job.selection.idx = activeIdxRef.idx;
+        job.selection.userPicked = true;
+      }
       savePersistedFloorShot(persistCtx.chatId, {
+        generationId: persistCtx.generationId,
         floor,
         swipe: persistCtx.swipe,
         subject,
@@ -1457,10 +1519,7 @@ function renderMultiShotCard(
         notifyWorkbench();
         const picked = shots[activeIdxRef.idx];
         if (picked) {
-          void uploadShotToTavernGallery(picked).then(() => {
-            persistFloorShot();
-            notifyWorkbench();
-          });
+          void archiveFloorShot(persistCtx.chatId, floor, persistCtx.swipe, persistCtx.generationId, activeIdxRef.idx, picked);
         }
       }
     };
@@ -1563,7 +1622,7 @@ function restoreFloorShotsForCurrentChat() {
           entry.shots.length,
           entry.shots.length,
           activeIdxRef,
-          { chatId, swipe: entry.swipe },
+          { chatId, swipe: entry.swipe, generationId: entry.generationId || newShotGeneration() },
         );
         restored++;
       }
@@ -1631,7 +1690,11 @@ function triggerRealImageGeneration(
     ? args.outfit_ids.map(x => String(x ?? '').trim()).filter(Boolean)
     : [];
 
-  activeShootingFloors.add(floor);
+  const key = shotFloorKey(boundChatId, floor);
+  const activeIdxRef: ShotSelection = { idx: 0 };
+  const job = { id: newShotGeneration(), cancelled: false, selection: activeIdxRef };
+  activeShootingFloors.set(key, job);
+  const ownsFloor = () => activeShootingFloors.get(key) === job && !job.cancelled;
   notifyWorkbench();
 
   upsertDirectorImageCard(
@@ -1735,14 +1798,14 @@ function triggerRealImageGeneration(
         console.warn(`${TAG}读取聊天服装锁定失败:`, error);
       }
 
+      if (!ownsFloor()) return;
       if (!isActionStillValid(actionKey, boundChatId)) {
         removeDirectorImageCard(floor, actionKey);
         return;
       }
 
       const shots: MultiCameraShot[] = [];
-      const activeIdxRef: { idx: number; userPicked?: boolean; judgeReason?: string } = { idx: 0 };
-      const persistCtx = { chatId: boundChatId, swipe };
+      const persistCtx = { chatId: boundChatId, swipe, generationId: job.id };
       let doneCount = 0;
       let lastErrorMsg = '';
       let recordedFirstMeta = false;
@@ -1771,6 +1834,7 @@ function triggerRealImageGeneration(
             const data = (await resp.json().catch(() => ({}))) as any;
             doneCount++;
 
+            if (!ownsFloor()) return;
             if (!isActionStillValid(actionKey, boundChatId)) {
               removeDirectorImageCard(floor, actionKey);
               return;
@@ -1781,7 +1845,7 @@ function triggerRealImageGeneration(
                   ? '出图配额已耗尽 (429)'
                   : String(data?.message ?? `出图失败 (HTTP ${resp.status})`);
               if (shots.length) {
-                renderMultiShotCard(floor, actionKey, subject, shots, cameras.length, doneCount, activeIdxRef);
+                renderMultiShotCard(floor, actionKey, subject, shots, cameras.length, doneCount, activeIdxRef, persistCtx);
               }
               return;
             }
@@ -1819,13 +1883,14 @@ function triggerRealImageGeneration(
             doneCount++;
             lastErrorMsg = String((error as Error)?.message ?? error).slice(0, 200);
             console.warn(`${TAG}第 ${floor} 楼机位 ${cam.name} 异常:`, error);
-            if (shots.length && isActionStillValid(actionKey, boundChatId)) {
+            if (ownsFloor() && shots.length && isActionStillValid(actionKey, boundChatId)) {
               renderMultiShotCard(floor, actionKey, subject, shots, cameras.length, doneCount, activeIdxRef, persistCtx);
             }
           }
         }),
       );
 
+      if (!ownsFloor()) return;
       if (!isActionStillValid(actionKey, boundChatId)) {
         removeDirectorImageCard(floor, actionKey);
         return;
@@ -1859,12 +1924,10 @@ function triggerRealImageGeneration(
         }
         // 自动将冠军机位上传酒馆图库并写入持久化索引 (刷新/重进自动恢复)
         const champion = shots[activeIdxRef.idx] ?? shots[0];
-        if (champion) {
-          await uploadShotToTavernGallery(champion);
-        }
-        if (isActionStillValid(actionKey, boundChatId)) {
+        if (ownsFloor() && isActionStillValid(actionKey, boundChatId)) {
           renderMultiShotCard(floor, actionKey, subject, shots, cameras.length, doneCount, activeIdxRef, persistCtx);
           savePersistedFloorShot(boundChatId, {
+            generationId: job.id,
             floor,
             swipe,
             subject,
@@ -1873,6 +1936,7 @@ function triggerRealImageGeneration(
             shots,
             updatedAt: Date.now(),
           });
+          if (champion) void archiveFloorShot(boundChatId, floor, swipe, job.id, activeIdxRef.idx, champion);
           if (cfg.debug_toast) {
             toastr.success(
               `拍摄定稿 (${shots.length} 机位，已自动精选 #${activeIdxRef.idx + 1})`,
@@ -1883,6 +1947,7 @@ function triggerRealImageGeneration(
         }
       }
     } catch (error) {
+      if (!ownsFloor()) return;
       if (!isActionStillValid(actionKey, boundChatId)) {
         removeDirectorImageCard(floor, actionKey);
         return;
@@ -1892,7 +1957,7 @@ function triggerRealImageGeneration(
       upsertDirectorImageCard(floor, `<div class="dyt-failed-row">画面绘制异常：${escapeHtml(msg)}</div>`, actionKey);
       toastr.error(msg, `${TAG}第 ${floor} 楼`);
     } finally {
-      activeShootingFloors.delete(floor);
+      if (activeShootingFloors.get(key) === job) activeShootingFloors.delete(key);
       notifyWorkbench();
     }
   })();
@@ -1900,6 +1965,8 @@ function triggerRealImageGeneration(
 
 /** 当前聊天正在播放的 BGM 键与曲目信息 (同场景防抖, 避免连楼打断同一首曲子) */
 let currentBgmState: { chatId: string; key: string; title: string; artist: string } | null = null;
+// The host has one BGM channel. Only the latest search may commit to it.
+let pendingBgm: { chatId: string; title: string; artist: string } | null = null;
 /** GD音乐台(music.gdstudio.xyz) 浏览器端直连节流 & 缓存 (严守 10s<=5 / 60s<=10, 仅限个人学习参考) */
 const gdBrowserReqs: number[] = [];
 const gdBrowserCache = new Map<string, { at: number; title: string; artist: string; url: string }>();
@@ -1993,6 +2060,7 @@ function triggerRealBgm(
 ) {
   const floor = base_request_id.split('-', 1)[0];
   if (args.action === 'stop') {
+    pendingBgm = null;
     try {
       pauseAudio('bgm');
       currentBgmState = null;
@@ -2015,13 +2083,22 @@ function triggerRealBgm(
 
   const dedupeKey = songId ? `id:${songId}` : `${title.toLowerCase()}|${artist.toLowerCase()}|${title ? '' : mood.toLowerCase()}`;
   if (currentBgmState && currentBgmState.chatId === boundChatId && currentBgmState.key === dedupeKey) {
+    // Reaffirming the currently playing track also supersedes an outstanding switch.
+    if (pendingBgm) {
+      pendingBgm = null;
+      notifyWorkbench();
+    }
     console.info(`${TAG}第 ${floor} 楼 BGM 与当前在播一致 (${dedupeKey}), 跳过不打断`);
     return;
   }
 
+  const intent = { chatId: boundChatId, title: title || mood || songId, artist };
+  pendingBgm = intent;
+  notifyWorkbench();
   void (async () => {
     try {
       const track = await resolveBgmTrack(query, title, artist, songId);
+      if (pendingBgm !== intent) return;
       if (!isActionStillValid(actionKey, boundChatId)) {
         console.info(`${TAG}第 ${floor} 楼 BGM 返回时已重 roll/切换聊天, 静默丢弃`);
         return;
@@ -2036,13 +2113,17 @@ function triggerRealBgm(
       const displayTitle = track.artist ? `${track.title} - ${track.artist}` : track.title;
       playAudio('bgm', { title: displayTitle, url: track.url });
       currentBgmState = { chatId: boundChatId, key: dedupeKey, title: track.title, artist: track.artist };
-      notifyWorkbench();
       beacon(`bgm_ok ${base_request_id} ${displayTitle.slice(0, 40)}`);
       if (getDirectorConfig().debug_toast) {
         toastr.success(`🎵 《${displayTitle}》`, `${TAG}第 ${floor} 楼配乐`, { timeOut: 8000 });
       }
     } catch (error) {
-      console.warn(`${TAG}第 ${floor} 楼 BGM 播放异常:`, error);
+      if (pendingBgm === intent) console.warn(`${TAG}第 ${floor} 楼 BGM 播放异常:`, error);
+    } finally {
+      if (pendingBgm === intent) {
+        pendingBgm = null;
+        notifyWorkbench();
+      }
     }
   })();
 }
@@ -3100,6 +3181,8 @@ function recordAction(entry: Omit<ActionEntry, 'at' | 'status' | 'told'>) {
 
 /** 作废某楼层的所有未作废动作; 返回本次作废的条目 (供告知导演) */
 function voidActionsFor(chatId: string, floor: number, reason: string): ActionEntry[] {
+  // 首答前尚无动作可作废；此时先撤销正在审阅的正文，即使后来又切回相同文本也不能复活。
+  if (activeReview?.chatId === chatId && activeReview.floor === floor) activeReview.invalidated = true;
   const hit = actionLog.actions.filter(
     a => a.chat_id === chatId && a.floor === floor && a.status === 'submitted',
   );
@@ -3155,6 +3238,17 @@ function markVoidTold(key: string) {
 const handled = new Set<string>();
 /** 串行队列: 桥的导演回合必须串行, 不能并发抢占 */
 let queue: Promise<void> = Promise.resolve();
+/** 回合串行，最多只需要一张在途凭据；不将正文写入持久化变量或日志。 */
+let activeReview: { chatId: string; floor: number; invalidated: boolean } | null = null;
+
+function readFloorInput(floor: number) {
+  const msg = getChatMessages(floor, { include_swipes: true })[0];
+  if (!msg || msg.message_id !== floor) return null;
+  const swipe = msg.swipe_id ?? 0;
+  // 老版 Helper 有 message，新版 include_swipes 返回 swipes 数组。
+  const legacy = (msg as typeof msg & { message?: string }).message;
+  return { swipe, text: legacy?.trim() || String(msg.swipes?.[swipe] ?? '').trim() };
+}
 
 async function handleFloor(message_id: number, chat_id: string, opts?: { forceManual?: boolean }) {
   try {
@@ -3179,9 +3273,9 @@ async function handleFloorInner(message_id: number, chat_id: string, opts?: { fo
       console.info(`${TAG}第 ${message_id} 楼等待期间聊天已切换 (仍绑 ${String(chat_id).slice(0, 10)}), 放弃`);
       return;
     }
-    const cur = getChatMessages(message_id, { include_swipes: true })[0];
-    swipe_id = cur?.swipe_id ?? 0;
-    text = (cur?.message ?? '').trim() || String(cur?.swipes?.[swipe_id] ?? '').trim();
+    const cur = readFloorInput(message_id);
+    swipe_id = cur?.swipe ?? 0;
+    text = cur?.text ?? '';
     if (text) {
       break;
     }
@@ -3229,9 +3323,22 @@ async function handleFloorInner(message_id: number, chat_id: string, opts?: { fo
     },
   ];
   const reqId = opts?.forceManual ? `${message_id}-${swipe_id}-m${Date.now()}` : `${message_id}-${swipe_id}`;
-  await runDirectorRound(`${getSessionPrefix()}${chat_id}`, reqId, messages);
-  if (pendingVoid) {
-    markVoidTold(pendingVoid.key);
+  const review = (activeReview = { chatId: chat_id, floor: message_id, invalidated: false });
+  const sourceIsCurrent = () => {
+    if (review.invalidated || getCurrentChatIdSafe() !== chat_id) return false;
+    try {
+      const live = readFloorInput(message_id);
+      return live?.swipe === swipe_id && live.text === text;
+    } catch {
+      return false; // 已删楼或 Helper 暂时读不到：不能凭旧图景开演。
+    }
+  };
+  try {
+    const accepted = await runDirectorRound(`${getSessionPrefix()}${chat_id}`, reqId, messages, sourceIsCurrent);
+    if (!accepted) { beacon(`stale ${reqId}`); return; }
+    if (pendingVoid) markVoidTold(pendingVoid.key);
+  } finally {
+    activeReview = null;
   }
 }
 
@@ -3339,13 +3446,16 @@ function clearCurrentPaletteInfo() {
   }
 }
 
-function getWorkbenchCurrentBgm(): { title: string; artist: string } | null {
+function getWorkbenchCurrentBgm() {
   const chatId = getCurrentChatIdSafe();
-  if (!chatId || !currentBgmState || currentBgmState.chatId !== chatId) return null;
-  return { title: currentBgmState.title, artist: currentBgmState.artist };
+  if (!chatId) return null;
+  if (currentBgmState?.chatId === chatId) return { title: currentBgmState.title, artist: currentBgmState.artist };
+  if (pendingBgm?.chatId === chatId) return { title: pendingBgm.title, artist: pendingBgm.artist, pending: true };
+  return null;
 }
 
 function stopWorkbenchBgm() {
+  pendingBgm = null;
   try {
     pauseAudio('bgm');
   } catch (error) {
@@ -3441,7 +3551,12 @@ function selectFloorShotFromWorkbench(floor: number, nextIdx: number) {
     if (!entry || !Array.isArray(entry.shots) || !entry.shots.length) return;
     const idx = Math.max(0, Math.min(Math.floor(Number(nextIdx) || 0), entry.shots.length - 1));
     const actionKey = `restored:${chatId}:${floor}:${entry.swipe}`;
-    const activeIdxRef = { idx, userPicked: true, judgeReason: entry.judgeReason };
+    const generationId = entry.generationId || newShotGeneration();
+    const job = activeShootingFloors.get(shotFloorKey(chatId, floor));
+    if (job && (job.id !== generationId || job.cancelled)) return;
+    const activeIdxRef = job?.selection ?? { idx, userPicked: true, judgeReason: entry.judgeReason };
+    activeIdxRef.idx = idx;
+    activeIdxRef.userPicked = true;
     renderMultiShotCard(
       floor,
       actionKey,
@@ -3450,34 +3565,11 @@ function selectFloorShotFromWorkbench(floor: number, nextIdx: number) {
       entry.shots.length,
       entry.shots.length,
       activeIdxRef,
-      { chatId, swipe: entry.swipe },
+      { chatId, swipe: entry.swipe, generationId },
     );
     // 立即持久化 activeIdx, 工作台缩略图高亮/重进恢复马上生效
-    savePersistedFloorShot(chatId, {
-      floor,
-      swipe: entry.swipe,
-      subject: entry.subject,
-      activeIdx: idx,
-      judgeReason: entry.judgeReason,
-      shots: entry.shots,
-      updatedAt: Date.now(),
-    });
-    const picked = entry.shots[idx];
-    if (picked) {
-      void uploadShotToTavernGallery(picked).then(() => {
-        if (getCurrentChatIdSafe() !== chatId) return;
-        savePersistedFloorShot(chatId, {
-          floor,
-          swipe: entry.swipe,
-          subject: entry.subject,
-          activeIdx: idx,
-          judgeReason: entry.judgeReason,
-          shots: entry.shots,
-          updatedAt: Date.now(),
-        });
-        notifyWorkbench();
-      });
-    }
+    savePersistedFloorShot(chatId, { ...entry, generationId, activeIdx: idx, updatedAt: Date.now() });
+    void archiveFloorShot(chatId, floor, entry.swipe, generationId, idx, entry.shots[idx]);
   } catch (error) {
     console.warn(`${TAG}工作台切换机位失败:`, error);
   }
@@ -3638,6 +3730,8 @@ $(() => {
     setTimeout(() => restoreFloorShotsForCurrentChat(), 5000);
   };
   eventOn(tavern_events.CHAT_CHANGED, () => {
+    pendingBgm = null;
+    if (activeReview) activeReview.invalidated = true;
     // 切换聊天: 清空本聊天语音内存缓存并停掉在播语音, 防止串台
     floorVoiceMap.clear();
     stopActiveVoicePlayback();
@@ -3650,6 +3744,7 @@ $(() => {
     toastr.success(`导演出勤 (${getSessionPrefix() === 'dyt-dev-' ? '8000开发' : '正式'}), 剧情到了就叫!`, TAG);
   }
   $(window).on('pagehide', () => {
+    pendingBgm = null;
     try {
       directorUi?.destroy();
     } catch {
