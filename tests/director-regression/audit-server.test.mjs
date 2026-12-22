@@ -563,3 +563,49 @@ test('视觉裁判的空占位下标不被误判成第 0 张（P2-11）', async 
   );
 });
 
+test('localhost 域名直链与 302 重定向均被 DNS/私网边界拦截（P1-04）', async () => {
+  const secretPort = new URL(fx.secretBase).port;
+  const localDomainUrl = `http://localhost:${secretPort}/secret.png`;
+  const hitsBefore = fx.secretHits.count;
+
+  const direct = await post(fx.base, '/api/generate-image', {
+    subject: `FIXTURE-URL:${localDomainUrl}`,
+    prompt: '合成域名直链',
+    floor: 53,
+    swipe: 1,
+  });
+  assert.equal(direct.status, 502, `localhost 直链必须被拒: ${direct.status} ${direct.text}`);
+
+  const redirect = await post(fx.base, '/api/generate-image', {
+    subject: `FIXTURE-URL:${fx.imageUpstreamBase}/redir?to=${encodeURIComponent(localDomainUrl)}`,
+    prompt: '合成域名重定向',
+    floor: 54,
+    swipe: 1,
+  });
+  assert.equal(redirect.status, 502, `302 跳 localhost 必须被拒: ${redirect.status} ${redirect.text}`);
+  assert.equal(fx.secretHits.count, hitsBefore, 'localhost 私网诱饵不得被命中');
+});
+
+test('视觉裁判仅有 1 张非零下标有效候选时返回真实下标（P2-02）', async () => {
+  await fs.mkdir(fx.outDirector, {recursive: true});
+  const shot2 = 'judge-single-nonzero.png';
+  await fs.writeFile(path.join(fx.outDirector, shot2), PNG_1PX);
+  const judged = await post(fx.base, '/api/judge-shots', {
+    subject: '单有效候选',
+    filenames: ['', shot2],
+    cam_names: ['空', '机位2'],
+  });
+  assert.equal(judged.status, 200, judged.text);
+  assert.equal(judged.json?.ok, true);
+  assert.equal(judged.json?.winner, 1, `单张有效图在下标 1 时必须返回 1，实际 ${judged.text}`);
+});
+
+test('色卡库合法 JSON 但 palettes 结构异常时返 500 且不覆盖原文件（P2-03）', async () => {
+  const hex = ['#111111', '#222222', '#333333'];
+  const badShape = '{"version":1,"palettes":"not-an-array"}';
+  await fs.writeFile(fx.palettesPath, badShape, 'utf8');
+  const res = await post(fx.base, '/api/palettes/save', {id: 'audit_bad_shape', name: '结构异常测试', hex_colors: hex});
+  assert.equal(res.status, 500, `结构异常时必须 500，实际 ${res.status}: ${res.text}`);
+  const after = await fs.readFile(fx.palettesPath, 'utf8');
+  assert.equal(after, badShape, '结构异常的色卡库文件不得被覆盖');
+});

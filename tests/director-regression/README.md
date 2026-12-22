@@ -32,10 +32,10 @@ Python 需安装 playwright、Pillow，命令行需有 Node、Git 和 ffmpeg。�
 
 以下用例全部运行在隔离临时目录与 `127.0.0.1` 动态端口，不读取仓库外配置，不触及真实 `5500` / `8000` / `8001` 与业务网络（脚本里出现的 `:5500` 只是被夹具重映射到本机动态端口的地址推导目标，没有监听）：
 
-- **服务端隔离回归（9 项）**：`node --test --test-timeout=20000 tests/director-regression/audit-server.test.mjs`
-  覆盖同秒同楼多机位不覆盖、并发色卡保存原子性、非法色码/ID 拒绝、默认远程色卡屏蔽（mood/reason/tags 不外发）、静态白名单与跨源控制、Host 头不参与地址推导、同秒并发 TTS 字节一致性；另补第三方图片直链与 `302` 重定向均不得摸到私网（P1-06）、色卡库 200 上限与损坏文件防覆盖（P2-07 + P2-08）、视觉裁判空占位下标不误判成第 0 张（P2-11）。
-- **前端时序隔离回归（8 项）**：`node --test --test-timeout=20000 tests/director-regression/audit-story.test.mjs`
-  覆盖等正文/首答期间手动重审发 `-m` 请求、关闭 TTS 后旧响应不合成、A→B 切聊天后迟到出图与换装不写入 B；另补 swipe 到新分支后新出图/配音照常执行并各自落盘（P0-01）、同 swipe 编辑重写使用独立 `-v<rev>` request_id（P1-05）、导演主动 `pick_palette` 成功落库并回填 `ok`（P1-01）、不同楼层连续手动重审不丢第二个（P1-02）、TTS 在途关开关与 `A→B→A` 都不复活旧语音（P1-03 + P1-04）。
+- **服务端隔离回归（12 项）**：`node --test --test-timeout=20000 tests/director-regression/audit-server.test.mjs`
+  覆盖同秒同楼多机位不覆盖、并发色卡保存原子性、非法色码/ID 拒绝、默认远程色卡屏蔽（mood/reason/tags 不外发）、静态白名单与跨源控制、Host 头不参与地址推导、同秒并发 TTS 字节一致性；另补第三方图片直链与 `302` 重定向禁访私网及 `localhost` DNS 边界（P1-06 / P1-04）、色卡库 200 上限与损坏/结构异常防覆盖（P2-07 + P2-08 + P2-03）、视觉裁判空占位及单非零下标有效候选（P2-11 + P2-02）。
+- **前端时序隔离回归（12 项）**：`node --test --test-timeout=20000 tests/director-regression/audit-story.test.mjs`
+  覆盖等正文/首答期间手动重审发 `-m` 请求、关闭 TTS 后旧响应不合成、A→B 切聊天后迟到出图与换装不写入 B；另补 swipe 到新分支后新出图/配音照常执行并各自落盘（P0-01）、同 swipe 编辑重写使用独立 `-v<rev>` request_id（P1-05）、导演主动 `pick_palette` 成功落库并回填 `ok`（P1-01）、不同楼层连续手动重审不丢第二个（P1-02）、TTS 在途关开关与 `A→B→A` 都不复活旧语音（P1-03 + P1-04）、跨刷新重载后再编辑同一楼层仍成功（P0-01）、同楼重审执行期间连点只发一次（P1-01）、排队期间切换 swipe 取消旧重审（P1-02）、导演等响应期间关再开 TTS 旧决策不执行（P1-03）。
   Windows PowerShell 下两种形态都要跑：`node --test --test-timeout=20000 tests/director-regression/audit-story.test.mjs` 与 `$env:AUDIT_FORCE_SOURCE='1'; node --test --test-timeout=20000 tests/director-regression/audit-story.test.mjs`（后者用 Node 内置类型擦除在内存里转译 `src/导演台/index.ts`；脚本按 `win.c/fc/z` 等全局取依赖，不联网、不落盘）。
 - **BGM 扩展时序回归（9 项）**：`node tests/director-regression/bgm-extra.cjs "<repo>"`（需 `NODE_PATH`、`JQUERY_FIXTURE`、`CHROMIUM_FIXTURE`）。
 - **端到端语音集成回归**：`node tests/director-regression/entry-integration.cjs "<repo>" candidate`（需 `PW_PATH`、`CHROMIUM_PATH`、`JQUERY_PATH` 及本机 `ffmpeg`；Windows 下已使用 `pathToFileURL` 加载 `--import` 桩）。

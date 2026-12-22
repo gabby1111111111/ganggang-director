@@ -211,6 +211,18 @@ function toolEnabled(name: string): boolean {
  * 之后即使立刻重新打开, 旧请求也因代次不符而不再落盘/播放 (只有新发起的请求才使用新代次).
  */
 const toolToggleGen = { image: 0, bgm: 0, tts: 0 };
+type ToolToggleSnapshot = { image: number; bgm: number; tts: number };
+/** 工具当前是否可用且开关代次仍是起跑快照: 关闭再立刻重开, 旧的导演决策照样被拒 */
+function toolEnabledForSnapshot(name: string, snap?: ToolToggleSnapshot): boolean {
+  if (!toolEnabled(name)) return false;
+  if (!snap) return true;
+  const imageTool = name === 'show_image' || name === 'pick_palette' || name === 'get_poses';
+  const bgmTool = name === 'play_music' || name === 'get_bgm_candidates';
+  if (imageTool && toolToggleGen.image !== snap.image) return false;
+  if (bgmTool && toolToggleGen.bgm !== snap.bgm) return false;
+  if (name === 'speak' && toolToggleGen.tts !== snap.tts) return false;
+  return true;
+}
 /** 语音意图令牌 (按聊天+楼层): speak 发起时生成, 关开关/重跑/切聊天即作废 (声明前移, 供 updateConfig 清理) */
 const voiceIntentTokens = new Map<string, string>();
 /** 语音意图键 (拼接 `${chatId}:${floor}`) */
@@ -220,9 +232,21 @@ function updateConfig(patch: Partial<DirectorConfig>): DirectorConfig {
   insertOrAssignVariables({ [DIRECTOR_CONFIG_KEY]: next }, { type: 'script', script_id: getScriptId() });
   if (patch.image_enabled === false) {
     toolToggleGen.image++;
-    // 取消全部在途拍摄: 迟到的机位/裁判回包都不再上屏
-    for (const job of activeShootingFloors.values()) job.cancelled = true;
+    // 取消全部在途拍摄: 迟到的机位/裁判回包都不再上屏, 并把还在转圈的加载卡片清掉
+    const stuck = [...activeShootingFloors.values()];
+    for (const job of stuck) job.cancelled = true;
     activeShootingFloors.clear();
+    const chatId = getCurrentChatIdSafe();
+    for (const job of stuck) {
+      if (chatId && job.chatId && job.chatId !== chatId) continue;
+      removeDirectorImageCard(job.floor, job.actionKey);
+      // 本楼若还有语音, 退回底部纯语音胶囊, 不因关图像丢台词
+      const voice = floorVoiceMap.get(job.floor);
+      if (voice && chatId && getLiveFloorSwipe(job.floor) !== null) {
+        upsertDirectorVoicePill(job.floor, voice.actionKey, voice.character, voice.line, voice.audioPath);
+      }
+    }
+    notifyWorkbench();
   }
   if (patch.tts_enabled === false) {
     toolToggleGen.tts++;
@@ -249,9 +273,10 @@ const CHAT_RECENT_CAMERAS_KEY = '导演台最近机位';
 const CHAT_SHOTS_INDEX_KEY = '导演台楼层剧照索引';
 const CHAT_VOICES_INDEX_KEY = '导演台楼层语音索引';
 const GALLERY_FOLDER_NAME = 'ganggang-director-shots';
-/** 正在后台出图的楼层集合 (供悬浮球角标显示在途拍摄数) */
+/** 正在后台出图的楼层集合 (供悬浮球角标显示在途拍摄数); 带楼层/actionKey/聊天, 关开关时能精确定位加载卡片 */
 type ShotSelection = { idx: number; userPicked?: boolean; judgeReason?: string };
-const activeShootingFloors = new Map<string, { id: string; cancelled: boolean; selection: ShotSelection }>();
+type ShootingJob = { id: string; cancelled: boolean; selection: ShotSelection; floor: number; actionKey: string; chatId: string };
+const activeShootingFloors = new Map<string, ShootingJob>();
 const shotFloorKey = (chatId: string, floor: number) => JSON.stringify([chatId, floor]);
 // getRandomValues 也适用于局域网 HTTP；同楼、同机位、同文件名的重拍必须有独立身份。
 const newShotGeneration = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('');
@@ -767,6 +792,8 @@ async function runDirectorRound(
   const boundChatId = dyt_chat_id.replace(/^dyt-(?:dev-)?/, '');
   // 本回合已执行过的演出工具: 同工具每回合最多一次 (迟到回包里的重复调用也不再执行)
   const performedTools = new Set<string>();
+  // 回合起跑时的开关代次快照: 等待响应期间关掉再重开, 旧决策也不得生效
+  const roundToggleGen: ToolToggleSnapshot = { ...toolToggleGen };
   resetDebugTrace();
   try {
     for (let round = 0; round < MAX_ROUNDS; round++) {
@@ -809,7 +836,7 @@ async function runDirectorRound(
           const actionKey = `${dyt_chat_id}:${base_request_id}:${call.function.name}`;
           // 仅演出类工具登记动作 (查询类/ nothing 不登记); 提前登记以便异步出图回调核对是否已被重 roll 作废.
           // 登记与执行前都校验开关: 关掉的能力不登记、不执行 (关闭再开启前已在途的调用同样被拦下)
-          const enabledNow = toolEnabled(call.function.name);
+          const enabledNow = toolEnabledForSnapshot(call.function.name, roundToggleGen);
           if (PERFORMANCE_TOOLS.has(call.function.name) && enabledNow && !duplicatedPerformance) {
             performedTools.add(call.function.name);
             const [floorStr, swipeStr] = base_request_id.split('-');
@@ -823,7 +850,7 @@ async function runDirectorRound(
             });
           }
           // 先真实执行 (查询类 await 取资料 / show_image 异步提交后台出图并立即回填)
-          const content = await executeToolCall(call, base_request_id, boundChatId, actionKey, duplicatedPerformance, epochToken);
+          const content = await executeToolCall(call, base_request_id, boundChatId, actionKey, duplicatedPerformance, epochToken, roundToggleGen);
           if (!sourceIsCurrent() || !chatEpochOk(epochToken)) return false;
           messages.push({ role: 'tool', tool_call_id: call.id, content });
         }
@@ -1417,7 +1444,7 @@ async function archiveFloorShot(
   generationId: string,
   idx: number,
   shot: MultiCameraShot,
-  opts?: { epochLease?: { chatId: string; epoch: number }; mediaGen?: number },
+  opts?: { epochLease?: { chatId: string; epoch: number }; mediaGen?: number; toggleGen?: ToolToggleSnapshot },
 ) {
   // 入口同步捕获 epoch 与楼层代次快照: 上传期间切聊天/作废, 回包一律丢弃 (绝不在 await 后重读新代次)
   const epochLease = opts?.epochLease ?? activeEpochFor(chatId);
@@ -1980,7 +2007,7 @@ function triggerRealImageGeneration(
   base_request_id: string,
   boundChatId: string,
   actionKey: string,
-  opts?: { epochLease?: { chatId: string; epoch: number }; mediaGen?: number },
+  opts?: { epochLease?: { chatId: string; epoch: number }; mediaGen?: number; toggleGen?: ToolToggleSnapshot },
 ) {
   const [floorStr, swipeStr] = base_request_id.split('-');
   const floor = Number(floorStr) || 0;
@@ -2020,7 +2047,7 @@ function triggerRealImageGeneration(
 
   const key = shotFloorKey(boundChatId, floor);
   const activeIdxRef: ShotSelection = { idx: 0 };
-  const job = { id: newShotGeneration(), cancelled: false, selection: activeIdxRef };
+  const job: ShootingJob = { id: newShotGeneration(), cancelled: false, selection: activeIdxRef, floor, actionKey, chatId: boundChatId };
   activeShootingFloors.set(key, job);
   const ownsFloor = () => stillOwned() && activeShootingFloors.get(key) === job && !job.cancelled;
   notifyWorkbench();
@@ -2376,7 +2403,7 @@ function triggerRealBgm(
   base_request_id: string,
   boundChatId: string,
   actionKey: string,
-  opts?: { epochLease?: { chatId: string; epoch: number }; mediaGen?: number },
+  opts?: { epochLease?: { chatId: string; epoch: number }; mediaGen?: number; toggleGen?: ToolToggleSnapshot },
 ) {
   const floor = base_request_id.split('-', 1)[0];
   const floorNo = Number(floor) || 0;
@@ -2564,7 +2591,7 @@ function triggerRealTts(
   base_request_id: string,
   boundChatId: string,
   actionKey: string,
-  opts?: { epochLease?: { chatId: string; epoch: number }; mediaGen?: number },
+  opts?: { epochLease?: { chatId: string; epoch: number }; mediaGen?: number; toggleGen?: ToolToggleSnapshot },
 ) {
   const [floorStr, swipeStr] = base_request_id.split('-');
   const floor = Number(floorStr) || 0;
@@ -2644,11 +2671,16 @@ function executeTool(
   base_request_id: string,
   boundChatId: string,
   actionKey: string,
-  opts?: { epochLease?: { chatId: string; epoch: number }; mediaGen?: number },
+  opts?: { epochLease?: { chatId: string; epoch: number }; mediaGen?: number; toggleGen?: ToolToggleSnapshot },
 ) {
   // 原始参数只留在内存日志里, 绝不写进持久化登记表 (actionLog 只记 key/楼/swipe/工具)
   const argSize = String(call.function.arguments ?? '').length;
   console.info(`${TAG}导演调用 ${call.function.name} (参数 ${argSize} 字符)`);
+  // 入口再校验一次开关快照: 导演等待响应期间关过哪怕一瞬间, 这条旧决策也不执行
+  if (PERFORMANCE_TOOLS.has(call.function.name) && !toolEnabledForSnapshot(call.function.name, opts?.toggleGen)) {
+    console.info(`${TAG}${call.function.name} 已过期 (开关代次变化), 跳过执行`);
+    return;
+  }
   if (call.function.name === 'show_image') {
     const args = parseToolArgs(call.function.arguments) as {
       subject?: string;
@@ -2701,13 +2733,14 @@ async function executeToolCall(
   actionKey: string,
   duplicated = false,
   epochLease?: { chatId: string; epoch: number },
+  toggleGen?: ToolToggleSnapshot,
 ): Promise<string> {
   const name = call.function.name;
   // 任务起跑时捕获楼层媒体代次并登记到 actionKey: 之后作废旧代次, 本任务的回包才失效
   const floorNo = Number(base_request_id.split('-', 1)[0]);
   const mediaGen = bindActionMediaGen(actionKey, boundChatId, floorNo);
   try {
-    if (!toolEnabled(name)) {
+    if (!toolEnabledForSnapshot(name, toggleGen)) {
       recordDebugDecision(`${name}(已关闭)`);
       return JSON.stringify({ ok: false, error: { code: 'disabled', message: `${name} 已在设置里关闭, 未执行` } });
     }
@@ -2766,7 +2799,7 @@ async function executeToolCall(
       return JSON.stringify({ ok: true, action: name, duplicate: true, message: '本回合已执行过该工具, 未重复执行' });
     }
     if (name === 'nothing' || PERFORMANCE_TOOLS.has(name)) {
-      executeTool(call, base_request_id, boundChatId, actionKey, { epochLease, mediaGen });
+      executeTool(call, base_request_id, boundChatId, actionKey, { epochLease, mediaGen, toggleGen });
       recordDebugDecision(name);
       return JSON.stringify(
         name === 'show_image'
@@ -3686,18 +3719,41 @@ function recordAction(entry: { key: string; chat_id: string; floor: number; swip
  * 之后同一 swipe 再跑用 `<楼>-<swipe>-v<rev>`, 免得桥把新请求当成旧的幂等重放。
  */
 const floorContentRev = new Map<string, number>();
-function bumpFloorContentRev(chatId: string, floor: number): number {
+/**
+ * 刷新/重载后内存代次归零, 但 actionLog 已持久化: 从同楼同 swipe 的历史 reqId 推出"下一可用版本",
+ * 避免新请求又用回已被 void 的 `<楼>-<swipe>` / `-v1` (被 recordAction 跳过且被判无效).
+ */
+function getMinUnusedRevFromActionLog(chatId: string, floor: number, swipe?: number): number {
+  let min = 0;
+  for (const a of actionLog.actions) {
+    if (a.chat_id !== chatId || a.floor !== floor) continue;
+    if (typeof swipe === 'number' && a.swipe !== swipe) continue;
+    // key = `<dyt_chat_id>:<reqId>:<tool>`
+    const first = a.key.indexOf(':');
+    const last = a.key.lastIndexOf(':');
+    if (first < 0 || last <= first) continue;
+    const reqId = a.key.slice(first + 1, last);
+    if (reqId === `${floor}-${a.swipe}`) {
+      min = Math.max(min, 1);
+      continue;
+    }
+    const m = new RegExp(`^${floor}-${a.swipe}-v(\\d+)$`).exec(reqId);
+    if (m) min = Math.max(min, Number(m[1]) + 1);
+  }
+  return min;
+}
+function getFloorContentRev(chatId: string, floor: number, swipe?: number): number {
+  return Math.max(floorContentRev.get(`${chatId}:${floor}`) ?? 0, getMinUnusedRevFromActionLog(chatId, floor, swipe));
+}
+function bumpFloorContentRev(chatId: string, floor: number, swipe?: number): number {
   const key = `${chatId}:${floor}`;
-  const rev = (floorContentRev.get(key) ?? 0) + 1;
+  const rev = getFloorContentRev(chatId, floor, swipe) + 1;
   floorContentRev.set(key, rev);
   if (floorContentRev.size > 400) {
     const oldest = floorContentRev.keys().next().value;
     if (typeof oldest === 'string' && oldest !== key) floorContentRev.delete(oldest);
   }
   return rev;
-}
-function getFloorContentRev(chatId: string, floor: number): number {
-  return floorContentRev.get(`${chatId}:${floor}`) ?? 0;
 }
 
 /** 作废某楼层的所有未作废动作; 返回本次作废的条目 (供告知导演) */
@@ -3777,7 +3833,7 @@ function readFloorInput(floor: number) {
   return { swipe, text: legacy?.trim() || String(msg.swipes?.[swipe] ?? '').trim() };
 }
 
-async function handleFloor(message_id: number, chat_id: string, opts?: { forceManual?: boolean; epoch?: number; swipe?: number }) {
+async function handleFloor(message_id: number, chat_id: string, opts?: { forceManual?: boolean; epoch?: number; swipe?: number; expectedSwipe?: number }) {
   try {
     await handleFloorInner(message_id, chat_id, opts);
   } catch (error) {
@@ -3786,7 +3842,7 @@ async function handleFloor(message_id: number, chat_id: string, opts?: { forceMa
   }
 }
 
-async function handleFloorInner(message_id: number, chat_id: string, opts?: { forceManual?: boolean; epoch?: number; swipe?: number }) {
+async function handleFloorInner(message_id: number, chat_id: string, opts?: { forceManual?: boolean; epoch?: number; swipe?: number; expectedSwipe?: number }) {
   beacon(`handle ${message_id} chat=${String(chat_id).slice(0, 10)}`);
   // 入队时绑定的 epoch: 排队期间聊天被切走/脚本卸载, 即使又切回同一聊天也不得执行离开前的任务
   const lease = { chatId: chat_id, epoch: typeof opts?.epoch === 'number' ? opts.epoch : bindChatEpoch().epoch };
@@ -3818,6 +3874,11 @@ async function handleFloorInner(message_id: number, chat_id: string, opts?: { fo
   }
   if (!stillQueued()) {
     beacon(`bail ${message_id} epoch changed`);
+    return;
+  }
+  // 手动重审绑定入队时的 swipe: 排队期间切了 swipe, 这句旧台词已不是当前正文, 直接放弃
+  if (typeof opts?.expectedSwipe === 'number' && swipe_id !== opts.expectedSwipe) {
+    beacon(`bail ${message_id} swipe changed`);
     return;
   }
 
@@ -3854,9 +3915,9 @@ async function handleFloorInner(message_id: number, chat_id: string, opts?: { fo
         `请阅读以下内容, 按你的判断调用工具 (nothing / show_image / play_music / speak; 有鲜活角色对白时优先调 speak 轻播一句 ≤20 字角色台词提示音; 信息不足可先查 get_story_context / get_character_info / get_outfit / get_wardrobe; 仅在场景明显切换时调 pick_palette):\n\n${text}`,
     },
   ];
-  // 自动首审 reqId 首次保留 `<楼>-<swipe>` (17 项门禁与桥幂等依赖); 同一 swipe 被编辑重写后改用 `-v<rev>`;
+  // 自动首审 reqId 首次保留 `<楼>-<swipe>` (17 项门禁与桥幂等依赖); 同一 swipe 被编辑重写 (含刷新前已 void) 后改用 `-v<rev>`;
   // 手动重审带独立时间戳。同一轮网络重试仍由 postChatWithRetry 复用同一 request_id 与请求体。
-  const contentRev = getFloorContentRev(chat_id, message_id);
+  const contentRev = getFloorContentRev(chat_id, message_id, swipe_id);
   const reqId = opts?.forceManual
     ? `${message_id}-${swipe_id}-m${Date.now()}`
     : contentRev > 0
@@ -4211,12 +4272,21 @@ function manualReviewFloor(floor?: number) {
     manualReviewPending.add(pendingKey);
     toastr.info(toastText(`已请导演重新审阅第 ${targetFloor} 楼…`), TAG);
     queue = queue
-      .then(() => {
+      .then(async () => {
         try {
           // 出队时重新校验: 聊天已切、epoch 已变或该楼已不存在 (删楼) 就不再执行
           if (!chatEpochOk(reviewLease) || disposed || getCurrentChatIdSafe() !== chatId) return;
+          // 排队期间用户切了 swipe: 入队时那句已不是当前展示的, 不得误审新正文
+          const live = readFloorInput(targetFloor);
+          if (!live || live.swipe !== swipeId) return;
           if (!getChatMessages(targetFloor, { include_swipes: true })[0]) return;
-          return errorCatched(handleFloor)(targetFloor, chatId, { forceManual: true, epoch: reviewLease.epoch });
+          // await 到底: 审阅真正结束后才释放 pendingKey, 执行期间再点同一楼仍会被合并
+          await errorCatched(handleFloor)(targetFloor, chatId, {
+            forceManual: true,
+            epoch: reviewLease.epoch,
+            expectedSwipe: swipeId,
+            swipe: swipeId,
+          });
         } finally {
           // 只删自己那个键: 别的楼层/别的 epoch 的排队不受影响
           manualReviewPending.delete(pendingKey);

@@ -263,7 +263,7 @@ function makeDom(state) {
  * 起一个「酒馆页面」：内置本地桥（/api/*）+ 脚本运行沙箱。
  * 所有请求只打到本机动态端口；5500 只是脚本推导出来的地址，由夹具映射过去。
  */
-async function bootPage({code, kind, chatId = 'room-a', floors = {}, scriptVars = {}}) {
+async function bootPage({code, kind, chatId = 'room-a', floors = {}, scriptVars = {}, chatVars = {}}) {
   const port = await freePort();
   const origin = `http://127.0.0.1:${port}`;
   const state = {
@@ -273,7 +273,8 @@ async function bootPage({code, kind, chatId = 'room-a', floors = {}, scriptVars 
     rows: JSON.parse(JSON.stringify(floors)),
     chatId,
     scriptVars: JSON.parse(JSON.stringify(scriptVars)),
-    chatVars: {},
+    // 传入 chatVars 即等价于「刷新页面 / 重载脚本后从酒馆变量恢复」
+    chatVars: structuredClone(chatVars),
     handlers: {},
     localCalls: [],
     bridgeSeq: [],
@@ -959,9 +960,11 @@ test('swipe 到新分支后新演出照常执行并各自落盘（P0-01）', asy
     toolReply(['show_image', {subject: `合成画面 ${tag}`, prompt: `画面 ${tag}`}], ['speak', {character: '合成角色', line: `台词 ${tag}`}]);
   // swipe 切换后楼层被重写，request_id 会带版本后缀（1-1-vN），所以按前缀匹配
   state.bridgeReplies['1-0'] = perform('A');
-  state.bridgeReplies['1-1'] = perform('B');
-  state.bridgeReplies['1-1-v1'] = perform('B');
-  state.bridgeReplies['*'] = finalReply('完成');
+  // 每次重逻辑都返回同一组演出，避免版本号变化后拿到「完成」而不再出图/配音
+  state.bridgeReplies['*'] = body => {
+    const rid = String(body?.host_session?.request_id ?? '');
+    return /^1-[01](?:-v\d+)?$/.test(rid) ? perform('B') : finalReply('完成');
+  };
 
   await page.fire('message_received', 1, 'normal');
   await page.until(() => state.imageCalls.length >= 1 && state.ttsCalls.length >= 1, 'swipe0 的出图与配音');
@@ -1132,4 +1135,154 @@ test('TTS 在途关开关 / A→B→A 都不让旧语音复活（P1-03 + P1-04�
   assert.equal(b.voicePillQueries, 0, '回到 A 也不得为过期语音挂胶囊');
   assert.deepEqual(b.pageErrors, []);
 });
+test('刷新/重载后再次编辑同一楼层仍能照常出图与配音（P0-01）', async () => {
+  const t0 = '首次编辑前的正文。';
+  const floors1 = {1: {role: 'assistant', message: t0, swipes: [t0], swipe_id: 0}};
+  const settings = {'导演台设置': {image_enabled: true, bgm_enabled: true, tts_enabled: true, debug_toast: false, camera_count: 1}};
+  const perform = tag =>
+    toolReply(['show_image', {subject: `合成画面 ${tag}`, prompt: `画面 ${tag}`}], ['speak', {character: '合成角色', line: `台词 ${tag}`}]);
 
+  // 第 1 个页面：编辑一次，拿到带 -v1 的回合
+  const page1 = await openPage({floors: floors1, scriptVars: settings});
+  const s1 = page1.state;
+  await page1.until(() => page1.hasHandler('message_received'), 'message_received 监听');
+  s1.bridgeReplies['*'] = perform('首次');
+  s1.imageReply = () => ({ok: true, image_url: `${page1.origin}/out/director/r1.png`, filename: 'r1.png'});
+
+  await page1.fire('message_received', 1, 'normal');
+  await page1.until(() => s1.chatVars['导演台动作登记表'] || s1.bridgeSeq.length >= 1, '首轮审阅');
+  await page1.until(() => s1.imageCalls.length >= 1 && s1.ttsCalls.length >= 1, '首轮出图与配音');
+  await page1.until(() => Boolean(s1.chatVars['导演台楼层语音索引']?.['room-a']?.['1:0']), '首轮语音落盘');
+
+  s1.rows[1].message = '第一次编辑后的正文。';
+  s1.rows[1].swipes = ['第一次编辑后的正文。'];
+  await page1.fire('message_edited', 1);
+  await page1.fire('message_received', 1, 'normal');
+  // 编辑事件的作废通知也可能排进队列，所以既可能是 -vN 也可能是 -mN；两者都算「新独立请求」
+  await page1.until(() => s1.bridgeSeq.some(x => /^1-0-(?:v\d+|m\d+)$/.test(x.id)), '编辑后的独立 request_id');
+  const firstRev = s1.bridgeSeq.filter(x => /^1-0-(?:v\d+|m\d+)$/.test(x.id)).map(x => x.id);
+  await page1.until(
+    () => String(s1.chatVars['导演台楼层语音索引']?.['room-a']?.['1:0']?.line ?? '') === '台词 首次',
+    '首次编辑后语音落盘',
+  );
+  const imageCalls1 = s1.imageCalls.length;
+  const ttsCalls1 = s1.ttsCalls.length;
+
+  // 第 2 个页面：沿用同一份 scriptVars / chatVars，等价于刷新或脚本重载
+  const page2 = await openPage({
+    floors: {1: {role: 'assistant', message: '第一次编辑后的正文。', swipes: ['第一次编辑后的正文。'], swipe_id: 0}},
+    scriptVars: s1.scriptVars,
+    chatVars: s1.chatVars,
+  });
+  const s2 = page2.state;
+  await page2.until(() => page2.hasHandler('message_received'), '重载后的 message_received 监听');
+  s2.bridgeReplies['*'] = perform('重载后');
+  s2.imageReply = () => ({ok: true, image_url: `${page2.origin}/out/director/r2.png`, filename: 'r2.png'});
+
+  s2.rows[1].message = '重载后第二次编辑的正文。';
+  s2.rows[1].swipes = ['重载后第二次编辑的正文。'];
+  await page2.fire('message_edited', 1);
+  await page2.fire('message_received', 1, 'normal');
+
+  await page2.until(() => s2.bridgeSeq.some(x => /^1-0-v[2-9]\d*$/.test(x.id)), '重载后的新版本号请求');
+  const fresh = s2.bridgeSeq.find(x => /^1-0-v[2-9]\d*$/.test(x.id));
+  assert.match(fresh.content, /重载后第二次编辑的正文/, '新请求须携带最新正文');
+  assert.notEqual(fresh.id, '1-0', '不得复用首轮 request_id');
+  assert.ok(!firstRev.includes(fresh.id), `重载后不得复用刷新前的 request_id（此前用过 ${firstRev.join(',')}）`);
+
+  await page2.until(() => s2.imageCalls.length >= 1 && s2.ttsCalls.length >= 1, '重载后的新出图与配音');
+  await page2.until(
+    () => String(s2.chatVars['导演台楼层语音索引']?.['room-a']?.['1:0']?.line ?? '') === '台词 重载后',
+    '重载后语音索引被更新',
+  );
+  assert.ok(imageCalls1 >= 1 && ttsCalls1 >= 1, '首轮应真的出图与配音');
+  assert.deepEqual(s1.pageErrors, []);
+  assert.deepEqual(s2.pageErrors, []);
+});
+
+test('同楼重审执行期间再点一次只发一次请求（P1-01）', async () => {
+  const page = await openPage({
+    floors: {1: {role: 'assistant', message: '重审正文。', swipes: ['重审正文。'], swipe_id: 0}},
+    scriptVars: {'导演台设置': {image_enabled: true, bgm_enabled: true, tts_enabled: false, debug_toast: false, camera_count: 1}},
+  });
+  const {state} = page;
+  await page.until(() => page.hasHandler('message_received'), 'message_received 监听');
+  let releaseManual = null;
+  state.bridgeReplies['*'] = () =>
+    new Promise(resolve => {
+      if (!releaseManual) {
+        releaseManual = () => resolve(finalReply('完成'));
+        return;
+      }
+      resolve(finalReply('重复完成'));
+    });
+
+  clickAction(page, 'review-floor', {floor: '1'});
+  await page.until(() => !!releaseManual && state.bridgeSeq.some(x => /^1-0-m\d+$/.test(x.id)), '首个重审请求已发出且仍在途');
+  const inFlight = state.bridgeSeq.find(x => /^1-0-m\d+$/.test(x.id));
+  clickAction(page, 'review-floor', {floor: '1'});
+  await sleep(80);
+  releaseManual();
+
+  await sleep(250);
+  const manual = state.bridgeSeq.filter(x => /^1-0-m\d+$/.test(x.id));
+  assert.equal(manual.length, 1, `同楼重审只应发一次，实际 ${JSON.stringify(state.bridgeSeq.map(x => x.id))}`);
+  assert.equal(manual[0].id, inFlight.id);
+  assert.deepEqual(state.pageErrors, []);
+});
+
+test('重审排队期间切 swipe，旧请求取消不审新正文（P1-02）', async () => {
+  const page = await openPage({
+    floors: {
+      1: {role: 'assistant', message: '第一楼正文。', swipes: ['第一楼正文。'], swipe_id: 0},
+      2: {role: 'assistant', message: '旧分片', swipes: ['旧分片', '新分片'], swipe_id: 0},
+    },
+    scriptVars: {'导演台设置': {image_enabled: true, bgm_enabled: true, tts_enabled: false, debug_toast: false, camera_count: 1}},
+  });
+  const {state} = page;
+  await page.until(() => page.hasHandler('message_received'), 'message_received 监听');
+  state.bridgeReplies['*'] = finalReply('完成');
+
+  // 卡住第 1 楼的首轮请求，让重审只能排队
+  state.held.set('1-0', () => {});
+  await page.fire('message_received', 1, 'normal');
+  await page.until(() => state.bridgeSeq.some(x => x.id === '1-0'), '第 1 楼首轮请求');
+  clickAction(page, 'review-floor', {floor: '2'});
+
+  // 第 2 楼此时被切到 swipe 1（正文换了）：排队中的重审必须作废
+  state.rows[2].swipe_id = 1;
+  state.rows[2].message = '新分片';
+  await page.fire('message_swiped', 2);
+  state.held.get('1-0')?.();
+
+  await sleep(250);
+  const stale = state.bridgeSeq.filter(x => /^2-[01]-m\d+$/.test(x.id));
+  assert.deepEqual(stale.map(x => x.id), [], `切 swipe 后旧重审不得审新正文: ${JSON.stringify(state.bridgeSeq.map(x => x.id))}`);
+  assert.deepEqual(state.pageErrors, []);
+});
+
+test('等响应期间关掉再开回 TTS，旧 speak 决策不执行（P1-03）', async () => {
+  const page = await openPage({
+    floors: {1: {role: 'assistant', message: '说台词的正文。', swipes: ['说台词的正文。'], swipe_id: 0}},
+    scriptVars: {'导演台设置': {image_enabled: true, bgm_enabled: true, tts_enabled: true, debug_toast: false, camera_count: 1}},
+  });
+  const {state} = page;
+  await page.until(() => page.hasHandler('message_received'), 'message_received 监听');
+
+  state.held.set('1-0', () => {});
+  state.bridgeReplies['1-0'] = toolReply(['speak', {character: '甲', line: '过期语音'}]);
+  state.bridgeReplies['*'] = finalReply('完成');
+  await page.fire('message_received', 1, 'normal');
+  await page.until(() => state.bridgeSeq.some(x => x.id === '1-0'), '首轮请求已发出');
+
+  clickAction(page, 'toggle-config', {key: 'tts_enabled'});
+  clickAction(page, 'toggle-config', {key: 'tts_enabled'});
+  assert.equal(state.scriptVars['导演台设置']?.tts_enabled, true, '此时开关应已开回');
+  state.held.get('1-0')?.();
+
+  await page.until(() => state.bridgeSeq.length >= 2, '回合继续');
+  await sleep(300);
+  assert.equal(state.ttsCalls.length, 0, `关过一轮后旧 speak 不得执行: ${JSON.stringify(state.ttsCalls)}`);
+  assert.deepEqual(Object.keys(state.chatVars['导演台楼层语音索引']?.['room-a'] ?? {}), [], '不得写入语音索引');
+  assert.deepEqual(state.pageErrors, []);
+});

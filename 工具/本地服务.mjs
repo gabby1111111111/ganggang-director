@@ -7,6 +7,7 @@
 
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import net from 'node:net';
@@ -699,6 +700,30 @@ function pickWhitelistedSakugaTags(requested) {
   return SAKUGA_TAG_WHITELIST.has(value) ? value : '';
 }
 
+/**
+ * 纯函数：判断一个 IP 字面地址是否安全（可被外部下载命中）。
+ * - 所有 IPv6 字面地址一律拒绝；
+ * - IPv4 拒绝 127/8、10/8、0/8、172.16/12、192.168/16、169.254/16、100.64/10，以及 >=224 的组播/保留段。
+ */
+function isSafeIpAddress(ip) {
+  const value = String(ip ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '');
+  if (!value) return false;
+  if (value.includes(':')) return false; // 任何 IPv6 字面地址都不收（含 ::1 / ::ffff:127.0.0.1）
+  const octets = value.split('.').map(part => (/^\d{1,3}$/.test(part) ? Number(part) : NaN));
+  if (octets.length !== 4 || !octets.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) return false;
+  const [a, b] = octets;
+  if (a === 127 || a === 0 || a === 10) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a >= 224) return false; // 组播 / 保留
+  return true;
+}
+
 /** 仅允许 http(s) 且非回环/内网的远端地址，防 SSRF */
 function isSafeRemoteUrl(raw, { allowPrivate = false } = {}) {
   let parsed;
@@ -712,18 +737,12 @@ function isSafeRemoteUrl(raw, { allowPrivate = false } = {}) {
   if (allowPrivate) return true;
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (host === 'localhost' || host === '::1' || host.endsWith('.localhost')) return false;
-  // 去前导 0 再判，防 127.000.000.001 一类写法绕过
+  // IP 字面量（含 127.0.0.1 / 0x7f.1 之类被 URL 规范化后的形式）统一交给 isSafeIpAddress
+  if (net.isIP(host)) return isSafeIpAddress(host);
   const octets = host.split('.').map(part => Number(part.replace(/^0+(?=\d)/, '')));
   if (octets.length === 4 && octets.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) {
-    const [a, b] = octets;
-    if (a === 127 || a === 0 || a === 10) return false;
-    if (a === 172 && b >= 16 && b <= 31) return false;
-    if (a === 192 && b === 168) return false;
-    if (a === 169 && b === 254) return false;
-    if (a === 100 && b >= 64 && b <= 127) return false;
-    return true;
+    return isSafeIpAddress(octets.join('.'));
   }
-  if (net.isIPv6(host)) return false; // 字面量 IPv6 一律不收
   return true;
 }
 
@@ -789,9 +808,36 @@ async function fetchSafeRemoteBytes(rawUrl, { maxBytes, timeoutMs = 30_000, head
     return isSafeRemoteUrl(parsed.toString(), { allowPrivate: false });
   };
 
+  /**
+   * 解析前的二次把关：域名必须解析到的每个地址都安全，防 DNS 指向回环/私网（localhost、nip.io 之类）。
+   * 与显式声明的本地模型服务同源时跳过（用户自己配的本机服务）。
+   */
+  const assertResolvedHostSafe = async raw => {
+    const parsed = new URL(String(raw));
+    if (allowedOrigin && parsed.origin === allowedOrigin) return;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (net.isIP(host)) {
+      if (!isSafeIpAddress(host)) throw Object.assign(new Error('远端地址不受信任'), { status: 400, blocked: true });
+      return;
+    }
+    let addrs;
+    try {
+      addrs = await dns.lookup(host, { all: true });
+    } catch {
+      throw Object.assign(new Error('远端地址不受信任'), { status: 400, blocked: true });
+    }
+    if (!Array.isArray(addrs) || !addrs.length) {
+      throw Object.assign(new Error('远端地址不受信任'), { status: 400, blocked: true });
+    }
+    if (!addrs.every(a => isSafeIpAddress(a?.address))) {
+      throw Object.assign(new Error('远端地址不受信任'), { status: 400, blocked: true });
+    }
+  };
+
   let current = String(rawUrl ?? '');
   for (let hop = 0; hop <= 3; hop++) {
     if (!isAllowed(current)) throw Object.assign(new Error('远端地址不受信任'), { status: 400, blocked: true });
+    await assertResolvedHostSafe(current);
     const resp = await fetch(current, {
       headers,
       redirect: 'manual',
@@ -1762,13 +1808,10 @@ async function handleJudgeShots(req, res) {
   // 保留原数组长度与空位：下标必须与 camNames 对齐，不能把空项过滤掉后再压缩
   const rawFiles = Array.isArray(body?.filenames) ? body.filenames.map(x => String(x ?? '').trim()) : [];
   const camNames = Array.isArray(body?.cam_names) ? body.cam_names.map(x => String(x ?? '').trim()) : [];
-  if (rawFiles.filter(Boolean).length < 2) {
-    sendJson(res, 200, { ok: true, winner: 0, fallback: true, reason: '候选不足 2 张，默认第 1 张' });
-    return;
-  }
 
   const validFiles = [];
-  // 过滤后保留原始下标：淘汰一张也不能让机位名错位
+  // 先收齐有效候选并保留原始下标（含空项占位），再统一判定是否够 2 张：
+  // 只有 1 张有效图落在下标 1 时必须退回 1，不能提前按「原始条数不足」返回 0。
   for (let srcIdx = 0; srcIdx < rawFiles.length && validFiles.length < 3; srcIdx++) {
     const fn = rawFiles[srcIdx];
     if (!fn || !/^[A-Za-z0-9._-]+$/.test(fn)) continue;
@@ -2242,7 +2285,8 @@ async function handlePalettesSave(req, res, body) {
           sendJson(res, 500, { ok: false, error: 'palettes_read_failed', message: '色卡库内容损坏，已放弃保存以免覆盖' });
           return;
         }
-        if (!lib || typeof lib !== 'object' || Array.isArray(lib)) {
+        // palettes 缺失或不是数组也属于结构损坏：绝不回落空数组覆盖原文件
+        if (!lib || typeof lib !== 'object' || Array.isArray(lib) || !Array.isArray(lib.palettes)) {
           console.error(`${LOG_PREFIX} [色卡] 色卡库结构异常, 已放弃保存`);
           sendJson(res, 500, { ok: false, error: 'palettes_read_failed', message: '色卡库结构异常，已放弃保存以免覆盖' });
           return;
@@ -2250,7 +2294,7 @@ async function handlePalettesSave(req, res, body) {
       } else {
         lib = { version: 1, palettes: [] };
       }
-      const list = Array.isArray(lib.palettes) ? lib.palettes : [];
+      const list = lib.palettes;
       const idx = list.findIndex(p => p?.id === entry.id);
       // 严格上限：已满 200 套时只允许更新既有条目，绝不写入第 201 套
       if (idx < 0 && list.length >= 200) {
