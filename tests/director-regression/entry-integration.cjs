@@ -3,7 +3,7 @@
    Usage: PW_PATH=... CHROMIUM_PATH=... node entry-integration.cjs <repo> [baseline|candidate] */
 'use strict';
 const fs=require('node:fs'),http=require('node:http'),os=require('node:os'),path=require('node:path'),assert=require('node:assert/strict');
-const {execFileSync,spawn}=require('node:child_process'),{once}=require('node:events'),crypto=require('node:crypto');
+const {execFileSync,spawn}=require('node:child_process'),{once}=require('node:events'),crypto=require('node:crypto'),{pathToFileURL}=require('node:url');
 const repo=path.resolve(process.argv[2]),baseline=process.argv[3]==='baseline',engine=require(process.env.PW_PATH||'playwright').chromium;
 const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dir-e2e-')), T=path.join(temp,'工具'),dist=path.join(temp,'dist','导演台');
 const product=f=>fs.readFileSync(path.join(repo,...f.split('/')));fs.mkdirSync(T);fs.mkdirSync(dist,{recursive:true});
@@ -30,7 +30,8 @@ let proxy,svc,browser,release;
  if(id==='1-0'||id==='2-0'){const n=Number(id[0]);assert(asText.includes(lines[n]));r.end(JSON.stringify({choices:[{message:{role:'assistant',tool_calls:[{id:'e2e'+n,type:'function',function:{name:'speak',arguments:JSON.stringify({character:'Fixture',line:lines[n]})}}]}}]}));}
  else r.end(JSON.stringify({choices:[{message:{role:'assistant',content:'done'}}]}));}).listen(0,'127.0.0.1');await once(proxy,'listening');
  const p=await getPort(),base='http://127.0.0.1:'+p;
- svc=spawn(process.execPath,['--import',path.join(temp,'upstream-stub.mjs'),path.join(T,'本地服务.mjs')],{cwd:temp,env:{PATH:process.env.PATH,HOME:temp,HOST:'127.0.0.1',PORT:String(p),BRIDGE_UPSTREAM:'http://127.0.0.1:'+proxy.address().port+'/fixture',GABBY_ASSETS_DIR:path.join(temp,'assets'),ST_VOICE_SETTINGS:path.join(temp,'empty.json'),DOUBAO_TTS_API_KEY:'synthetic-only-not-a-key'},stdio:['ignore','pipe','pipe']});
+ // --import 只接受 file: URL: Windows 绝对盘符路径直接传会被当成裸包名
+ svc=spawn(process.execPath,['--import',pathToFileURL(path.join(temp,'upstream-stub.mjs')).href,path.join(T,'本地服务.mjs')],{cwd:temp,env:{PATH:process.env.PATH,HOME:temp,HOST:'127.0.0.1',PORT:String(p),BRIDGE_UPSTREAM:'http://127.0.0.1:'+proxy.address().port+'/fixture',GABBY_ASSETS_DIR:path.join(temp,'assets'),ST_VOICE_SETTINGS:path.join(temp,'empty.json'),DOUBAO_TTS_API_KEY:'synthetic-only-not-a-key'},stdio:['ignore','pipe','pipe']});
  let serviceTrace='';svc.stdout.on('data',x=>serviceTrace+=x);svc.stderr.on('data',x=>serviceTrace+=x);
  await wait(async()=>{try{return (await fetch(base+'/dist/导演台/index.js')).ok}catch{return false}});
  browser=await engine.launch({executablePath:process.env.CHROMIUM_PATH||undefined,args:['--no-sandbox','--disable-background-networking','--autoplay-policy=no-user-gesture-required','--mute-audio']});const page=await browser.newPage();page.setDefaultTimeout(8000);page.on('pageerror',e=>errors.push(e.message));
@@ -52,4 +53,4 @@ let proxy,svc,browser,release;
  assert.deepEqual(clientCalls,want);assert.deepEqual(output.voices,want);assert.equal(output.legacyPill,baseline);assert.equal(output.newPill,true);assert(output.played>0);assert.equal(voiceKeys.length,want.length);
  for(let i=0;i<voiceKeys.length;i++){const url=new URL(voiceKeys[i]);assert.equal(url.origin,base);const cold=Buffer.from(await(await fetch(url)).arrayBuffer());assert.equal(getHash(cold),getHash(fs.readFileSync(path.join(temp,want[i]===lines[2]?'new.mp3':'old.mp3'))));}
  console.log(JSON.stringify({mode:baseline?'baseline (old dispatch observed)':'candidate',browser:browser.version(),bundle:getHash(product('dist/导演台/index.js')),bridgeRequests:upstreamEvents,ttsDispatched:clientCalls,ui:output,nativePlaybackObserved:true,coldReadVerified:true,noRealSTOrMediaSuppliers:true}));
-})().catch(e=>{console.error(e);process.exitCode=1;}).finally(async()=>{if(browser)await browser.close();if(svc)svc.kill();if(proxy)proxy.close();if(release)release();fs.rmSync(temp,{recursive:true,force:true});});
+})().catch(e=>{console.error(e);process.exitCode=1;}).finally(async()=>{if(browser)await browser.close();if(svc){svc.kill();await Promise.race([once(svc,'exit'),sleep(1500)]);}if(proxy)proxy.close();if(release)release();fs.rmSync(temp,{recursive:true,force:true});});

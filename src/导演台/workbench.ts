@@ -32,6 +32,8 @@ export interface DirectorConfigLike {
 }
 
 export interface DirectorWorkbenchBridge {
+  /** 当前聊天 id; 聊天改变后工作台据此清空展开态/撤图确认/大图, 不显示上一个聊天的图 */
+  getChatId(): string;
   getConfig(): DirectorConfigLike;
   updateConfig(patch: Partial<DirectorConfigLike>): DirectorConfigLike;
   getEnvironmentInfo(): { isDev: boolean; sessionPrefix: string; localSvcOrigin: string };
@@ -904,6 +906,33 @@ const WORKBENCH_CSS = `
   background: color-mix(in srgb, var(--SmartThemeQuoteColor, #8ab4f8) 14%, transparent);
 }
 .dyt-settings__mini-btn:disabled { opacity: 0.42; cursor: default; }
+.dyt-settings__token-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4em;
+  min-width: 0;
+}
+.dyt-settings__token-input {
+  flex: 1 1 8em;
+  min-width: 0;
+  padding: 0.32em 0.5em;
+  border: 1px solid var(--SmartThemeBorderColor, #666);
+  border-radius: 0.35em;
+  background: transparent;
+  color: var(--SmartThemeBodyColor, #e6e6e6);
+  font-size: 0.92em;
+  line-height: 1.3;
+}
+.dyt-settings__token-input:focus-visible {
+  outline: none;
+  border-color: var(--SmartThemeQuoteColor, #8ab4f8);
+}
+.dyt-settings__token-status {
+  color: var(--SmartThemeEmColor, #999);
+  font-size: 0.82em;
+  line-height: 1.3;
+}
 .dyt-settings__footer { display: flex; }
 .dyt-settings__primary-btn {
   flex: 1 1 auto;
@@ -962,9 +991,30 @@ const WORKBENCH_CSS = `
 }
 `;
 
+/** 已挂载实例登记: 新实例挂载时主动释放旧实例, 热重载重叠时旧实例的 delete 不会抹掉新实例 */
+interface MountedDirectorUi {
+  destroy: () => void;
+  node?: HTMLElement | null;
+  style?: HTMLStyleElement | null;
+  settingsRoot?: HTMLElement | null;
+  released?: boolean;
+}
+
+type DirectorUiHost = Window & typeof globalThis & { __dytWorkbenchMounted?: MountedDirectorUi | null };
+
+const HOST_KEY = '__dytWorkbenchMounted';
+
 export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () => void; openWorkbench: () => void } {
-  const doc = window.parent?.document ?? document;
-  const win = (window.parent ?? window) as Window & typeof globalThis;
+  const hostWin = window.parent ?? window;
+  const doc = hostWin?.document ?? document;
+  const win = hostWin as DirectorUiHost;
+
+  // 先释放上一个还活着的实例 (释放后它的 destroy 只会移除自己, 不会顺带删掉本实例的节点/样式)
+  try {
+    win[HOST_KEY]?.destroy?.();
+  } catch (error) {
+    console.warn(`${TAG}释放旧工作台实例失败:`, error);
+  }
 
   let destroyed = false;
   let prefs: DirectorWorkbenchUiPrefs = { ...DEFAULT_PREFS };
@@ -979,6 +1029,7 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
   let settingsRetryTimer: number | null = null;
   let settingsRetries = 0;
   let wbRoot: HTMLElement | null = null;
+  let styleEl: HTMLStyleElement | null = null;
   let orbEl: HTMLButtonElement | null = null;
   let panelEl: HTMLElement | null = null;
   let lightboxEl: HTMLElement | null = null;
@@ -995,6 +1046,12 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
   let unsubscribeVoice: (() => void) | null = null;
   let removeArmedFloor: number | null = null;
   let removeArmTimer: number | null = null;
+  let currentChatId = '';
+  let chatIdKnown = false;
+  let lightboxFocusIndex = -1;
+  let lastFocusedBeforeLightbox: HTMLElement | null = null;
+  let tokenDraft = '';
+  let tokenEditing = false;
 
   function clampNumber(value: number, max: number): number {
     return Math.min(Math.max(0, value), Math.max(0, max));
@@ -1013,22 +1070,27 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
     }
   }
 
-  function cleanupDom() {
-    try {
-      doc.querySelectorAll(SETTINGS_SELECTOR).forEach(node => node.remove());
-      doc.querySelectorAll(WB_ROOT_SELECTOR).forEach(node => node.remove());
-      doc.getElementById(STYLE_ID)?.remove();
-    } catch {
-      /* ignore */
-    }
+  /** 释放时才删掉本实例自己创建的节点/样式, 不按选择器批量删除 (否则热重载重叠会误删新实例的界面) */
+  function destroyOwnDom() {
+    const nodes = [settingsRoot, wbRoot, styleEl];
+    settingsRoot = null;
+    wbRoot = null;
+    styleEl = null;
+    nodes.forEach(node => {
+      try {
+        node?.remove();
+      } catch {
+        /* ignore */
+      }
+    });
   }
 
   function ensureStyle() {
-    doc.getElementById(STYLE_ID)?.remove();
-    const style = doc.createElement('style');
-    style.id = STYLE_ID;
-    style.textContent = WORKBENCH_CSS;
-    (doc.head ?? doc.documentElement).appendChild(style);
+    styleEl?.remove();
+    styleEl = doc.createElement('style');
+    styleEl.id = STYLE_ID;
+    styleEl.textContent = WORKBENCH_CSS;
+    (doc.head ?? doc.documentElement).appendChild(styleEl);
   }
 
   /** 语音播放态就地更新: 只切换当前已挂载语音按钮的类名与图标, 不重建面板, 图片舞台 0 闪烁 */
@@ -1083,6 +1145,80 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
     }
   }
 
+  // ---- 本地服务令牌: 只放酒馆父页面 sessionStorage (仅当前标签页), 不回显/不写日志/不进聊天变量 ----
+  const TOKEN_KEY_PREFIX = 'dyt:token:';
+  const TOKEN_INPUT_ATTR = 'data-dyt-token-input';
+
+  function tokenStorage(): Storage | null {
+    try {
+      return win.sessionStorage ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function localSvcOrigin(): string {
+    try {
+      return bridge.getEnvironmentInfo().localSvcOrigin || '';
+    } catch {
+      return '';
+    }
+  }
+
+  function readStoredToken(): string {
+    const origin = localSvcOrigin();
+    const storage = tokenStorage();
+    if (!origin || !storage) return '';
+    try {
+      return storage.getItem(TOKEN_KEY_PREFIX + origin) ?? '';
+    } catch {
+      return '';
+    }
+  }
+
+  function onTokenInput(event: Event) {
+    const input = event.target as HTMLInputElement | null;
+    if (!input || input.tagName !== 'INPUT' || input.getAttribute(TOKEN_INPUT_ATTR) !== '1') return;
+    tokenDraft = input.value;
+  }
+
+  function saveTokenFromDraft(statusEl: HTMLElement | null) {
+    const origin = localSvcOrigin();
+    const storage = tokenStorage();
+    const status = statusEl ?? (settingsRoot?.querySelector('.dyt-settings__token-status') as HTMLElement | null);
+    const token = tokenDraft.trim();
+    if (!origin || !storage) {
+      if (status) status.textContent = '当前环境不支持本地保存';
+      return;
+    }
+    try {
+      if (token) storage.setItem(TOKEN_KEY_PREFIX + origin, token);
+      else storage.removeItem(TOKEN_KEY_PREFIX + origin);
+    } catch {
+      if (status) status.textContent = '保存失败，请检查浏览器存储权限';
+      return;
+    }
+    tokenDraft = '';
+    tokenEditing = false;
+    // 清空输入框但不写回任何令牌内容
+    const input = settingsRoot?.querySelector(`[${TOKEN_INPUT_ATTR}="1"]`) as HTMLInputElement | null;
+    if (input) {
+      input.value = '';
+      try {
+        input.blur();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (status) status.textContent = token ? '已保存到当前标签页' : '已清除';
+  }
+
+  function clearStoredToken(statusEl: HTMLElement | null) {
+    tokenDraft = '';
+    tokenEditing = false;
+    saveTokenFromDraft(statusEl);
+  }
+
   // -------------------------------------------------------------------------
   // 组件 A: 扩展设置抽屉
   // -------------------------------------------------------------------------
@@ -1127,6 +1263,15 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
     const actionEl = target.closest('[data-dyt-action]') as HTMLElement | null;
     if (!actionEl) return;
     const action = actionEl.dataset.dytAction;
+    if (action === 'save-token' || action === 'clear-token') {
+      event.preventDefault();
+      const statusEl = actionEl.closest('.dyt-settings__token-row')?.querySelector('.dyt-settings__token-status') as
+        | HTMLElement
+        | null;
+      if (action === 'save-token') saveTokenFromDraft(statusEl);
+      else clearStoredToken(statusEl);
+      return;
+    }
     if (action === 'repick-palette') {
       event.preventDefault();
       if (!(actionEl as HTMLButtonElement).disabled) bridge.clearCurrentPalette();
@@ -1140,7 +1285,10 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
   }
 
   function buildSettingsShell(target: HTMLElement) {
-    doc.querySelectorAll(SETTINGS_SELECTOR).forEach(node => node.remove());
+    settingsRoot?.remove();
+    doc
+      .querySelectorAll(`${SETTINGS_SELECTOR}:not([data-dyt-owner="current"])`)
+      .forEach(node => node.remove());
     const root = doc.createElement('div');
     root.className = 'dyt-settings';
     root.setAttribute('data-dyt-settings-root', '1');
@@ -1155,6 +1303,7 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
       `</div>`;
     root.addEventListener('change', onSettingsChange);
     root.addEventListener('click', onSettingsClick);
+    root.addEventListener('input', onTokenInput);
     target.appendChild(root);
     settingsRoot = root;
     settingsContent = root.querySelector('.dyt-settings__body') as HTMLElement | null;
@@ -1193,6 +1342,19 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
       badge.setAttribute('title', `会话前缀 ${env.sessionPrefix} · 本地代理 ${env.localSvcOrigin}`);
     }
     if (!settingsContent) return;
+    // 正在输入令牌时重建会丢内容: 只要焦点还在令牌输入框就整体跳过重建 (其余子区域很少变化)
+    const activeEl = doc.activeElement as HTMLElement | null;
+    const tokenInputFocused =
+      !!activeEl && activeEl.getAttribute?.(TOKEN_INPUT_ATTR) === '1' && !!settingsRoot.contains(activeEl);
+    if (tokenInputFocused) {
+      tokenEditing = true;
+      tokenDraft = (activeEl as HTMLInputElement).value;
+      return;
+    }
+    if (tokenEditing) {
+      tokenEditing = false;
+      tokenDraft = '';
+    }
     let palette: { id: string; name: string; colors: string[] } | null = null;
     let bgm: { title: string; artist: string; pending?: boolean } | null = null;
     try {
@@ -1227,6 +1389,16 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
       )
       .join('');
     const envLineText = `${env.isDev ? '开发模式' : '纯玩模式'} (${env.sessionPrefix}) · ${env.localSvcOrigin}`;
+    // 令牌只判断"是否已存", 绝不把内容塞进 HTML / 日志 / 聊天变量
+    const tokenRow =
+      `<div class="dyt-settings__token-row">` +
+      `<input type="password" class="dyt-settings__token-input" ${TOKEN_INPUT_ATTR}="1" value="" ` +
+      `autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" ` +
+      `aria-label="本地服务令牌" placeholder="${readStoredToken() ? '已保存，输入新令牌可覆盖' : '可选：本地服务令牌'}" />` +
+      `<button type="button" class="dyt-settings__mini-btn" data-dyt-action="save-token" title="保存到当前标签页">保存</button>` +
+      `<button type="button" class="dyt-settings__mini-btn" data-dyt-action="clear-token" title="清除已保存的令牌">清除</button>` +
+      `<span class="dyt-settings__token-status" role="status" aria-live="polite"></span>` +
+      `</div>`;
     settingsContent.innerHTML =
       `<div class="dyt-settings__section">` +
       `<div class="dyt-settings__section-title">感官能力总开关</div>` +
@@ -1247,8 +1419,12 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
       `</div>` +
       `<div class="dyt-settings__status-row">` +
       `<div class="dyt-settings__palette-info"><span class="dyt-settings__label">${bgm?.pending ? '正在搜曲' : '在播配乐'}</span>${bgmHtml}</div>` +
-      (bgm ? `<button type="button" class="dyt-settings__mini-btn" data-dyt-action="stop-bgm">暂停配乐</button>` : '') +
+      (bgm ? `<button type="button" class="dyt-settings__mini-btn" data-dyt-action="stop-bgm">${bgm.pending ? '取消搜曲' : '暂停配乐'}</button>` : '') +
       `</div>` +
+      `</div>` +
+      `<div class="dyt-settings__section">` +
+      `<div class="dyt-settings__section-title">本地服务令牌</div>` +
+      tokenRow +
       `</div>` +
       `<div class="dyt-settings__footer">` +
       `<button type="button" class="dyt-settings__primary-btn" data-dyt-action="open-workbench">打开导演台工作台</button>` +
@@ -1350,6 +1526,7 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
       badge.hidden = pending <= 0;
     }
     orbEl.setAttribute('aria-expanded', panelOpen ? 'true' : 'false');
+    syncOrbAccessibility();
   }
 
   function renderTimelineItem(item: DirectorTimelineItem): string {
@@ -1482,7 +1659,7 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
       liveParts.push(
         `<div class="dyt-wb__live-group">` +
           `<span class="dyt-wb__live-name" title="${escapeHtml(bgmTitle)}">${bgm.pending ? '正在搜曲：' : '♪ '}${escapeHtml(bgmTitle)}</span>` +
-          `<button type="button" class="dyt-wb__mini-icon" data-dyt-wb="stop-bgm" title="暂停配乐" aria-label="暂停配乐">⏸</button>` +
+          `<button type="button" class="dyt-wb__mini-icon" data-dyt-wb="stop-bgm" title="${bgm.pending ? '取消搜曲' : '暂停配乐'}" aria-label="${bgm.pending ? '取消搜曲' : '暂停配乐'}">⏸</button>` +
           `</div>`,
       );
     }
@@ -1656,11 +1833,32 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
     orbEl = orb;
   }
 
+  /** Lightbox 内可聚焦元素 (目前只有关闭按钮), 用于打开时聚焦与 Tab 循环 */
+  function lightboxFocusables(): HTMLElement[] {
+    if (!lightboxEl) return [];
+    const nodes = Array.from(
+      lightboxEl.querySelectorAll<HTMLElement>('button, [href], input, [tabindex]:not([tabindex="-1"])'),
+    );
+    return nodes.filter(node => !node.hasAttribute('disabled') && node.getAttribute('aria-hidden') !== 'true');
+  }
+
+  function focusLightbox(direction: -1 | 0 | 1) {
+    const nodes = lightboxFocusables();
+    if (!nodes.length) return;
+    const next =
+      direction === 0 ? 0 : (lightboxFocusIndex + direction + nodes.length) % nodes.length;
+    lightboxFocusIndex = next;
+    try {
+      nodes[next].focus();
+    } catch {
+      /* ignore */
+    }
+  }
+
   function openLightbox(url: string, alt: string) {
     if (!wbRoot || !url) return;
-    lightboxUrl = url;
-    lightboxAlt = alt;
     if (!lightboxEl || !lightboxEl.isConnected) {
+      lastFocusedBeforeLightbox = (doc.activeElement as HTMLElement | null) ?? null;
       lightboxEl = doc.createElement('div');
       lightboxEl.className = 'dyt-wb__lightbox';
       lightboxEl.setAttribute('role', 'dialog');
@@ -1673,30 +1871,41 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
         if (target === lightboxEl || target.closest('.dyt-wb__lightbox-close')) closeLightbox();
       });
       wbRoot.appendChild(lightboxEl);
+    } else if (!lastFocusedBeforeLightbox) {
+      lastFocusedBeforeLightbox = (doc.activeElement as HTMLElement | null) ?? null;
     }
+    lightboxUrl = url;
+    lightboxAlt = alt;
     const img = lightboxEl.querySelector('img');
     if (img) {
       img.src = lightboxUrl;
       img.alt = lightboxAlt || '剧照大图预览';
     }
+    lightboxFocusIndex = -1;
+    focusLightbox(0);
   }
 
   function closeLightbox(restoreFocus = true) {
     if (!lightboxEl) {
       lightboxUrl = '';
       lightboxAlt = '';
+      lightboxFocusIndex = -1;
+      lastFocusedBeforeLightbox = null;
       return;
     }
+    const previous = lastFocusedBeforeLightbox;
     lightboxEl.remove();
     lightboxEl = null;
     lightboxUrl = '';
     lightboxAlt = '';
-    if (restoreFocus) {
-      try {
-        (panelEl?.querySelector('[data-dyt-wb="close"]') as HTMLElement | null)?.focus();
-      } catch {
-        /* ignore */
-      }
+    lightboxFocusIndex = -1;
+    lastFocusedBeforeLightbox = null;
+    if (!restoreFocus) return;
+    try {
+      if (previous && previous.isConnected) previous.focus();
+      else (panelEl?.querySelector('[data-dyt-wb="close"]') as HTMLElement | null)?.focus();
+    } catch {
+      /* ignore */
     }
   }
 
@@ -1852,8 +2061,18 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
     else expandedFloors.delete(floor);
   }
 
+  function syncOrbAccessibility() {
+    if (!orbEl) return;
+    // 面板打开 (含 ≤600px 时 CSS 隐藏悬浮球) → 悬浮球退出 Tab 序, 不能聚焦到看不见的按钮
+    const hidden = panelOpen;
+    orbEl.tabIndex = hidden ? -1 : 0;
+    if (hidden) orbEl.setAttribute('aria-hidden', 'true');
+    else orbEl.removeAttribute('aria-hidden');
+  }
+
   function syncPanelOpenState() {
     if (wbRoot) wbRoot.dataset.panelOpen = panelOpen ? 'true' : 'false';
+    syncOrbAccessibility();
   }
 
   function openPanel() {
@@ -1892,8 +2111,32 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
     else openPanel();
   }
 
+  function readChatId(): string {
+    try {
+      return String(bridge.getChatId() ?? '');
+    } catch {
+      return '';
+    }
+  }
+
+  /** 聊天变了: 清空展开态/撤图确认并关掉旧聊天的大图, 不显示上一个聊天的剧照 */
+  function handleChatChangeIfNeeded() {
+    const nextChatId = readChatId();
+    if (!chatIdKnown) {
+      chatIdKnown = true;
+      currentChatId = nextChatId;
+      return;
+    }
+    if (nextChatId === currentChatId) return;
+    currentChatId = nextChatId;
+    expandedFloors.clear();
+    resetRemoveArmState();
+    closeLightbox(false);
+  }
+
   function refreshAll() {
     if (destroyed) return;
+    handleChatChangeIfNeeded();
     syncPanelOpenState();
     applyTheme();
     renderSettings();
@@ -1908,20 +2151,37 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
     }
   }
 
+  function isEditingTarget(target: EventTarget | null): boolean {
+    const el = target as HTMLElement | null;
+    if (!el) return false;
+    return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable;
+  }
+
   const onKeydown = (event: KeyboardEvent) => {
-    if (event.key !== 'Escape' || event.defaultPrevented) return;
-    if (lightboxUrl) {
-      closeLightbox();
-      event.preventDefault();
-      event.stopPropagation();
-      return;
+    if (event.defaultPrevented) return;
+    // Lightbox 打开时焦点锁在大图内: Tab/Shift+Tab 在关闭按钮上循环
+    if (lightboxEl && lightboxUrl) {
+      if (event.key === 'Tab') {
+        if (lightboxFocusables().length <= 1) {
+          event.preventDefault();
+          focusLightbox(0);
+          return;
+        }
+        event.preventDefault();
+        focusLightbox(event.shiftKey ? -1 : 1);
+        return;
+      }
+      if (event.key === 'Escape') {
+        closeLightbox();
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
     }
+    if (event.key !== 'Escape') return;
     if (!panelOpen) return;
-    const target = event.target as HTMLElement | null;
-    const editingOutside =
-      !!target &&
-      !wbRoot?.contains(target) &&
-      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+    const target = event.target as Node | null;
+    const editingOutside = !!target && !wbRoot?.contains(target) && isEditingTarget(target);
     if (editingOutside) return;
     closePanel();
     event.preventDefault();
@@ -1934,7 +2194,14 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
   };
 
   // ---- 初始化 ----
-  cleanupDom();
+  // 此刻本实例尚未创建任何节点: 清掉旧 iframe 卸载时未能释放的残留界面 (旧版本或已失效 realm 的 destroy 抛错)
+  try {
+    doc.querySelectorAll(SETTINGS_SELECTOR).forEach(node => node.remove());
+    doc.querySelectorAll(WB_ROOT_SELECTOR).forEach(node => node.remove());
+    doc.getElementById(STYLE_ID)?.remove();
+  } catch {
+    /* ignore */
+  }
   ensureStyle();
 
   wbRoot = doc.createElement('div');
@@ -1948,6 +2215,7 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
   (doc.body ?? doc.documentElement).appendChild(wbRoot);
   renderOrb();
   applyOrbPosition();
+  currentChatId = readChatId();
   refreshAll();
 
   try {
@@ -1977,64 +2245,93 @@ export function mountDirectorUi(bridge: DirectorWorkbenchBridge): { destroy: () 
   }
   refreshAll();
 
+  function releaseInstance() {
+    if (destroyed) return;
+    destroyed = true;
+    if (settingsRetryTimer !== null) {
+      try {
+        win.clearTimeout(settingsRetryTimer);
+      } catch {
+        /* ignore */
+      }
+      settingsRetryTimer = null;
+    }
+    try {
+      unsubscribe?.();
+    } catch {
+      /* ignore */
+    }
+    unsubscribe = null;
+    try {
+      unsubscribeVoice?.();
+    } catch {
+      /* ignore */
+    }
+    unsubscribeVoice = null;
+    resetRemoveArmState();
+    try {
+      resizeObserver?.disconnect();
+    } catch {
+      /* ignore */
+    }
+    resizeObserver = null;
+    try {
+      doc.removeEventListener('keydown', onKeydown, true);
+    } catch {
+      /* ignore */
+    }
+    try {
+      win.removeEventListener('resize', onResize);
+    } catch {
+      /* ignore */
+    }
+    destroyOwnDom();
+    settingsContent = null;
+    orbEl = null;
+    panelEl = null;
+    lightboxEl = null;
+    lightboxFocusIndex = -1;
+    panelOpen = false;
+    lightboxUrl = '';
+    lightboxAlt = '';
+    orbDrag = null;
+    panelDrag = null;
+    removeArmedFloor = null;
+    tokenDraft = '';
+    tokenEditing = false;
+    expandedFloors.clear();
+  }
+
+  function announceMounted(): MountedDirectorUi {
+    const handle: MountedDirectorUi = {
+      destroy: () => {
+        releaseInstance();
+        // 只注销自己: 若登记已换成新实例, 不能把新实例的登记抹掉
+        if (win[HOST_KEY] === handle) win[HOST_KEY] = null;
+      },
+      get node() {
+        return wbRoot;
+      },
+      get style() {
+        return styleEl;
+      },
+      get settingsRoot() {
+        return settingsRoot;
+      },
+      get released() {
+        return destroyed;
+      },
+    };
+    win[HOST_KEY] = handle;
+    return handle;
+  }
+
+  const instanceHandle = announceMounted();
+
   return {
     openWorkbench: () => {
       if (!destroyed) openPanel();
     },
-    destroy: () => {
-      if (destroyed) return;
-      destroyed = true;
-      if (settingsRetryTimer !== null) {
-        try {
-          win.clearTimeout(settingsRetryTimer);
-        } catch {
-          /* ignore */
-        }
-        settingsRetryTimer = null;
-      }
-      try {
-        unsubscribe?.();
-      } catch {
-        /* ignore */
-      }
-      unsubscribe = null;
-      try {
-        unsubscribeVoice?.();
-      } catch {
-        /* ignore */
-      }
-      unsubscribeVoice = null;
-      resetRemoveArmState();
-      try {
-        resizeObserver?.disconnect();
-      } catch {
-        /* ignore */
-      }
-      resizeObserver = null;
-      try {
-        doc.removeEventListener('keydown', onKeydown, true);
-      } catch {
-        /* ignore */
-      }
-      try {
-        win.removeEventListener('resize', onResize);
-      } catch {
-        /* ignore */
-      }
-      cleanupDom();
-      settingsRoot = null;
-      settingsContent = null;
-      wbRoot = null;
-      orbEl = null;
-      panelEl = null;
-      lightboxEl = null;
-      panelOpen = false;
-      lightboxUrl = '';
-      lightboxAlt = '';
-      orbDrag = null;
-      panelDrag = null;
-      removeArmedFloor = null;
-      expandedFloors.clear();
-    },
+    destroy: () => instanceHandle.destroy(),
   };
 }

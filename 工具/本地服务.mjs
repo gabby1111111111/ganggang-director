@@ -9,6 +9,7 @@ import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import net from 'node:net';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -46,14 +47,73 @@ const IMAGE_API_BASE = (process.env.IMAGE_API_BASE?.trim() || '').replace(/\/+$/
 const IMAGE_MODEL = process.env.IMAGE_MODEL?.trim() || '';
 const JUDGE_MODEL = process.env.JUDGE_MODEL?.trim() || '';
 const IMAGE_TIMEOUT_MS = 300_000;
+/** 显式开启后才允许把固定白名单标签发往 Sakugabooru；默认只走本地色卡库与兜底预设 */
+const PALETTE_REMOTE_ENABLED = /^(1|true|yes|on)$/i.test(String(process.env.DIRECTOR_SAKUGA_REMOTE || '').trim());
 
 const OUT_FIT_BASE = `http://localhost:${PORT}/assets/img/outfits/`;
 const CHAR_BASE = `http://localhost:${PORT}/assets/img/characters/`;
+
+/** 精确发布的酒馆脚本（不整树外发仓库） */
+const RELEASE_JS = path.join(WORKSPACE, 'dist', '导演台', 'index.js');
+const RELEASE_URL_PATH = '/dist/导演台/index.js';
+/** 只读素材根：图片 / 出图 / 语音 / BGM */
+const IMG_ROOT = path.resolve(ASSETS_ROOT, 'img');
+const OUT_BGM_DIR = path.join(WORKSPACE, 'out', 'bgm');
+/** 图片体积与远端抓取上限 */
+const MAX_STATIC_BYTES = 40 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024;
+const SAKUGA_MAX_JSON_BYTES = 4 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// 访问边界：默认只回环；CORS 只放行明确受信任的酒馆 Origin；可选 X-Director-Token
+// ---------------------------------------------------------------------------
+
+const DEFAULT_ALLOWED_ORIGINS = [
+  'http://localhost:8000',
+  'http://127.0.0.1:8000',
+  'http://localhost:8001',
+  'http://127.0.0.1:8001',
+];
+/** 受信任酒馆 Origin（小写）。DIRECTOR_ALLOWED_ORIGINS 逗号分隔即可追加 */
+const EXTRA_ALLOWED_ORIGINS = String(process.env.DIRECTOR_ALLOWED_ORIGINS || '')
+  .split(',')
+  .map(s => s.trim().replace(/\/+$/, '').toLowerCase())
+  .filter(Boolean);
+const ALLOWED_ORIGINS = new Set([...DEFAULT_ALLOWED_ORIGINS, ...EXTRA_ALLOWED_ORIGINS]);
+/** 是否为非回环监听（只用于启动前强制要求 token + 显式来源，不参与 Origin 判定） */
+const NON_LOOPBACK_LISTEN = !isLoopbackHost(HOST);
+/** 显式配置的对外服务地址（反代/端口转发），未配置时才回落到回环自身 */
+const PUBLIC_ORIGIN = String(process.env.DIRECTOR_PUBLIC_ORIGIN || '')
+  .trim()
+  .replace(/\/+$/, '');
+const DIRECTOR_TOKEN = String(process.env.DIRECTOR_TOKEN || '').trim();
 
 // —— Sakugabooru 实抽大师色卡
 const SAKUGA_POST_JSON = 'https://www.sakugabooru.com/post.json';
 const SAKUGA_USER_AGENT = 'ganggang-director/1.0 (local palette picker; personal non-commercial use)';
 const SAKUGA_DEFAULT_TAGS = 'character_acting lighting -explosions -fighting -mecha order:random';
+/** 允许发往 Sakugabooru 的固定白名单标签：绝不携带用户 mood/reason/tags/正文 */
+const SAKUGA_TAG_WHITELIST = new Set(
+  [
+    SAKUGA_DEFAULT_TAGS,
+    'character_acting order:random',
+    'character_acting',
+    'order:random',
+    'scenery order:random',
+    'lighting order:random',
+    'smoke order:random',
+    'water order:random',
+    'fire order:random',
+    'rain order:random',
+    'night order:random',
+    'sky order:random',
+    'clouds order:random',
+    'reflection order:random',
+    'blur order:random',
+    'close-up order:random',
+    'colorful order:random',
+  ].map(t => t.toLowerCase()),
+);
 const SAKUGA_MAX_FILE_BYTES = 8 * 1024 * 1024;
 const SAKUGA_PALETTE_COLORS = 7;
 /** 抽取失败时的兜底大师色卡 (清透秋夜蓝紫 + 暖金 + 珊瑚红, 绝不偏灰发脏) */
@@ -129,12 +189,16 @@ function mimeOf(file) {
   return MIME.get(path.extname(file).toLowerCase()) || 'application/octet-stream';
 }
 
-/** 所有响应统一带这两条头（酒馆助手 iframe 与本地页面都要跨源取） */
+/**
+ * 所有响应统一带这两条头（酒馆助手 iframe 与本地页面都要跨源取）。
+ * 只回显明确受信任的酒馆 Origin，绝不回 * 或未登记来源。
+ */
 function baseHeaders(extra = {}) {
   return {
-    'Access-Control-Allow-Origin': '*',
+    Vary: 'Origin',
     'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
-    'Access-Control-Allow-Headers': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Director-Token',
+    'Access-Control-Expose-Headers': 'Content-Type, Content-Length',
     'Access-Control-Max-Age': '600',
     'Cache-Control': 'no-store',
     ...extra,
@@ -159,6 +223,68 @@ function sendJson(res, status, value, extra) {
   res.end(body);
 }
 
+function isLoopbackHost(host) {
+  const h = String(host || '')
+    .trim()
+    .replace(/^\[(.*)\]$/, '$1')
+    .toLowerCase();
+  if (!h) return false;
+  if (net.isIPv4(h)) return h.startsWith('127.');
+  if (net.isIPv6(h)) return h === '::1' || h === '0:0:0:0:0:0:0:1';
+  return h === 'localhost';
+}
+
+/** 规范化 Origin：去空白、去尾斜杠、小写（白名单与请求都用这同一套） */
+function normalizeOrigin(origin) {
+  return String(origin ?? '')
+    .trim()
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
+
+/** 是否为受信任的酒馆 Origin：只认白名单精确匹配，不做任何按端口的放宽 */
+function isTrustedOrigin(origin) {
+  const value = normalizeOrigin(origin);
+  if (!value) return false;
+  return ALLOWED_ORIGINS.has(value);
+}
+
+/** 该请求是否来自受信任前端（无 Origin = 本地脚本/Node 测试） */
+function isTrustedRequest(req) {
+  const origin = req.headers?.origin;
+  if (origin === undefined) return true;
+  return isTrustedOrigin(origin);
+}
+
+/**
+ * 媒体绝对地址的基址：
+ * 1) 显式配置的 DIRECTOR_PUBLIC_ORIGIN 优先；
+ * 2) Origin 精确受信时，协议+主机名取自该 Origin，端口固定回本服务（媒体始终由本服务提供）；
+ * 3) 其余（含无 Origin 的 Node 测试）回落到回环，绝不读 Host 头。
+ */
+function resolveBaseUrl(req) {
+  if (PUBLIC_ORIGIN) return PUBLIC_ORIGIN;
+  const origin = normalizeOrigin(req?.headers?.origin);
+  if (origin && ALLOWED_ORIGINS.has(origin)) {
+    try {
+      const parsed = new URL(origin);
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname) {
+        return `${parsed.protocol}//${parsed.hostname}:${PORT}`;
+      }
+    } catch {
+      /* 落到回环兜底 */
+    }
+  }
+  return `http://${HOST === 'localhost' ? 'localhost' : '127.0.0.1'}:${PORT}`;
+}
+
+function safeEqual(a, b) {
+  const left = Buffer.from(String(a ?? ''), 'utf8');
+  const right = Buffer.from(String(b ?? ''), 'utf8');
+  if (!left.length || left.length !== right.length) return false;
+  return crypto.timingSafeEqual(left, right);
+}
+
 /**
  * 把 URL 路径解成文件系统路径，并挡住 ../ 穿越。
  * 中文路径在 URL 里是百分号编码，所以必须先 decodeURIComponent。
@@ -178,6 +304,25 @@ function resolveSafe(rootDir, urlPath) {
   return target;
 }
 
+/**
+ * 静态资源用的真实路径校验：解码后必须仍在根内，且 realpath 解析掉符号链接/联接后仍在根内。
+ * 返回 null 表示拒绝。
+ */
+async function resolveRealInside(rootDir, urlPath) {
+  const target = resolveSafe(rootDir, urlPath);
+  if (!target) return null;
+  let realRoot;
+  let realTarget;
+  try {
+    realRoot = await fsp.realpath(rootDir);
+    realTarget = await fsp.realpath(target);
+  } catch {
+    return null; // 不存在或不可解析
+  }
+  if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) return null;
+  return realTarget;
+}
+
 /** 只给静态树用的黑名单：严禁把敏感文件/隐藏目录端出去 */
 function isDenied(target, rootDir) {
   const rel = path.relative(rootDir, target).split(path.sep);
@@ -189,9 +334,38 @@ function isDenied(target, rootDir) {
   );
 }
 
-/** 脱敏日志中的 apikey=... */
+/** 脱敏日志与错误响应中的密钥、URL 查询串 */
 function redactSecrets(s) {
-  return String(s ?? '').replace(/apikey=[^&\s"']+/gi, 'apikey=***');
+  return String(s ?? '')
+    .replace(/apikey=[^&\s"']+/gi, 'apikey=***')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer ***');
+}
+
+/** 对外错误文案：只放行本服务自造的几类安全文案，其余（上游原始错误、正文、路径、凭据）一律换成兜底 */
+const SAFE_PUBLIC_MESSAGES = new Set([
+  '响应体过大',
+  '视频内容为空',
+  '视频地址不受信任',
+  '图片地址不受信任',
+  '重定向缺少目标 HTTP',
+  '重定向次数过多',
+  '标签不在白名单内',
+]);
+
+function publicErrorMessage(error, fallback = '服务暂时不可用') {
+  if (!error) return fallback;
+  const status = Number(error.status);
+  const code = String(error.code || '');
+  if (Number.isInteger(status) && status >= 400) return `上游服务返回 HTTP ${status}`;
+  if (/ETIMEDOUT|TIMEOUT|AbortError/i.test(code) || /timeout|aborted?/i.test(String(error.message || ''))) {
+    return '上游服务超时';
+  }
+  const message = String(error.message ?? '').trim();
+  const safe =
+    Boolean(message) &&
+    (SAFE_PUBLIC_MESSAGES.has(message) || /^[^A-Za-z0-9]*[^\x00-\x7F]{2,40}$/.test(message)) &&
+    !/apikey|bearer|https?:\/\/|[\\/][\\/]|:///i.test(message);
+  return (safe ? redactSecrets(message) : fallback).slice(0, 200);
 }
 
 // ---------------------------------------------------------------------------
@@ -372,16 +546,38 @@ function buildStyles(text) {
   return { generated_at: new Date().toISOString(), count: rows.length, rows };
 }
 
+/** 请求体超限错误：调用方据 status 统一回 413 payload_too_large */
+function payloadTooLargeError() {
+  return Object.assign(new Error('请求体过大'), { status: 413, code: 'payload_too_large' });
+}
+
 async function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
     total += chunk.length;
-    if (total > maxBytes) throw new Error('请求体过大');
+    if (total > maxBytes) throw payloadTooLargeError();
     chunks.push(chunk);
   }
   const text = Buffer.concat(chunks).toString('utf8').trim();
   return text ? JSON.parse(text) : {};
+}
+
+/**
+ * 统一读取并解析 JSON 请求体：超限 → 413 payload_too_large，其它解析/读取失败 → 400 invalid_json。
+ * 返回 { ok: true, body } 或 { ok: false }（错误响应已写完）。
+ */
+async function readJsonBodyOrReject(req, res, maxBytes) {
+  try {
+    return { ok: true, body: await readJsonBody(req, maxBytes) };
+  } catch (error) {
+    if (error?.status === 413) {
+      sendJson(res, 413, { ok: false, error: 'payload_too_large', message: '请求体超过大小上限' });
+      return { ok: false };
+    }
+    sendJson(res, 400, { ok: false, error: 'invalid_json', message: '请求体不是合法 JSON' });
+    return { ok: false };
+  }
 }
 
 const dataUrlCache = new Map(); // filePath -> { mtimeMs, size, dataUrl }
@@ -428,7 +624,7 @@ async function fileToDataUrl(filePath) {
           );
         }
       } catch (error) {
-        console.warn(`${LOG_PREFIX} [压缩参考图] 降级原图 (${path.basename(filePath)}):`, error?.message ?? error);
+        console.warn(`${LOG_PREFIX} [压缩参考图] 降级原图 (${path.basename(filePath)}):`, publicErrorMessage(error, '压缩失败'));
       }
     }
     if (!dataUrl) {
@@ -481,6 +677,7 @@ function buildFallbackPalette(reason, queryTags) {
     palette_id: makePaletteId('fallback', hexColors),
     custom_style: buildPaletteStyle(hexColors),
     hex_colors: hexColors,
+    // 绝不把用户 mood/reason 原文写进 provenance, 只回报命中的白名单标签
     provenance: {
       post_id: null,
       post_url: '',
@@ -494,36 +691,101 @@ function buildFallbackPalette(reason, queryTags) {
   };
 }
 
+/** 只接受固定白名单里的标签组合，其余（含用户自由标签/氛围词）一律丢弃 */
+function pickWhitelistedSakugaTags(requested) {
+  const raw = String(requested ?? '').trim();
+  if (!raw) return '';
+  const value = raw.toLowerCase().replace(/\s+/g, ' ');
+  return SAKUGA_TAG_WHITELIST.has(value) ? value : '';
+}
+
+/** 仅允许 http(s) 且非回环/内网的远端地址，防 SSRF */
+function isSafeRemoteUrl(raw, { allowPrivate = false } = {}) {
+  let parsed;
+  try {
+    parsed = new URL(String(raw ?? ''));
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  if (parsed.username || parsed.password) return false;
+  if (allowPrivate) return true;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (isLoopbackHost(host)) return false;
+  if (net.isIPv4(host)) {
+    const [a, b] = host.split('.').map(Number);
+    if (a === 10 || a === 0 || a === 127) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false;
+  }
+  if (net.isIPv6(host)) return false; // 字面量 IPv6 一律不收
+  return true;
+}
+
+/** 带大小上限的流式读取（远端响应体） */
+async function readBodyLimited(resp, maxBytes) {
+  const declared = Number(resp.headers?.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw Object.assign(new Error('响应体过大'), { status: 413, tooLarge: true });
+  }
+  const chunks = [];
+  let total = 0;
+  if (resp.body) {
+    const reader = resp.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value?.length ?? 0;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw Object.assign(new Error('响应体过大'), { status: 413, tooLarge: true });
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } finally {
+      reader.releaseLock?.();
+    }
+  }
+  return Buffer.concat(chunks);
+}
+
 async function searchSakugaCandidates(queryTags) {
-  const url = `${SAKUGA_POST_JSON}?limit=40&page=1&tags=${encodeURIComponent(queryTags)}`;
+  const tags = pickWhitelistedSakugaTags(queryTags);
+  if (!tags) throw new Error('标签不在白名单内');
+  const url = `${SAKUGA_POST_JSON}?limit=40&page=1&tags=${encodeURIComponent(tags)}`;
   const resp = await fetch(url, {
     headers: { 'User-Agent': SAKUGA_USER_AGENT, Accept: 'application/json' },
     signal: AbortSignal.timeout(15_000),
   });
   if (!resp.ok) throw new Error(`Sakugabooru 返回 HTTP ${resp.status}`);
-  const posts = await resp.json();
+  const raw = await readBodyLimited(resp, SAKUGA_MAX_JSON_BYTES);
+  const posts = JSON.parse(raw.toString('utf8'));
   if (!Array.isArray(posts)) throw new Error('Sakugabooru 返回非数组');
   return posts
     .filter(p => {
       if (!p || !p.id || !p.file_url) return false;
       if (String(p.file_ext ?? '').toLowerCase() !== 'mp4') return false;
       const size = Number(p.file_size);
-      return Number.isFinite(size) && size > 0 && size <= SAKUGA_MAX_FILE_BYTES;
+      return Number.isFinite(size) && size > 0 && size <= SAKUGA_MAX_FILE_BYTES && isSafeRemoteUrl(p.file_url);
     })
     .slice(0, 4);
 }
 
 async function extractPaletteFromPost(post, tmpDir) {
-  const videoPath = path.join(tmpDir, `sakuga_${post.id}.mp4`);
-  const framePath = path.join(tmpDir, `sakuga_${post.id}.png`);
+  const videoPath = path.join(tmpDir, `sakuga_${Number(post.id) || 'post'}.mp4`);
+  const framePath = path.join(tmpDir, `sakuga_${Number(post.id) || 'post'}.png`);
+  if (!post || !isSafeRemoteUrl(post.file_url)) throw new Error('视频地址不受信任');
   const resp = await fetch(post.file_url, {
     headers: { 'User-Agent': SAKUGA_USER_AGENT },
     signal: AbortSignal.timeout(30_000),
   });
   if (!resp.ok) throw new Error(`下载视频失败 HTTP ${resp.status}`);
-  const buf = Buffer.from(await resp.arrayBuffer());
+  // 实际读入大小也要卡上限，不能只信 post.json 里的 file_size
+  const buf = await readBodyLimited(resp, SAKUGA_MAX_FILE_BYTES);
   if (!buf.length) throw new Error('视频内容为空');
-  if (buf.length > SAKUGA_MAX_FILE_BYTES) throw new Error('视频超过 8MB 上限');
   await fsp.writeFile(videoPath, buf);
 
   await execFileAsync(
@@ -552,24 +814,22 @@ async function extractPaletteFromPost(post, tmpDir) {
 
 async function handleSakugaPalette(req, res) {
   const startedAt = Date.now();
-  let body;
-  try {
-    body = await readJsonBody(req);
-  } catch (error) {
-    sendJson(res, 400, { ok: false, error: 'invalid_json', message: String(error?.message ?? error) });
-    return;
-  }
+  const read = await readJsonBodyOrReject(req, res);
+  if (!read.ok) return;
+  const body = read.body;
 
-  const baseTags = String(body?.tags ?? '').trim() || SAKUGA_DEFAULT_TAGS;
+  const baseTags = pickWhitelistedSakugaTags(body?.tags) || SAKUGA_DEFAULT_TAGS;
   const mood = String(body?.mood ?? '').trim();
+  const reason = String(body?.reason ?? '').trim();
   const forceRandom = Boolean(body?.force_random);
 
-  // 优先匹配 Gabby 招牌色卡库 (工具/palettes.json), 命中即毫秒级返回, 100% 干净不发脏
+  // 优先匹配招牌色卡库 (工具/palettes.json), 命中即毫秒级返回, 100% 干净不发脏
+  // 注意: mood/reason/自由 tags 只在本地参与打分, 绝不出本机
   if (!forceRandom) {
     try {
       const lib = JSON.parse(await fsp.readFile(PALETTES_JSON, 'utf8'));
       const list = Array.isArray(lib?.palettes) ? lib.palettes : [];
-      const hay = `${mood} ${String(body?.tags ?? '')} ${String(body?.reason ?? '')}`.toLowerCase().trim();
+      const hay = `${mood} ${reason}`.toLowerCase().trim();
       let best = null;
       let bestScore = 0;
       for (const p of list) {
@@ -585,12 +845,12 @@ async function handleSakugaPalette(req, res) {
           best = p;
         }
       }
-      // 无任何氛围词且库里有默认首套 (已验收冠军) 时直接命中首套; 有氛围词时需至少命中 1 个关键词, 未命中才去 Sakugabooru 现抽新氛围
+      // 无任何氛围词且库里有默认首套 (已验收冠军) 时直接命中首套; 有氛围词时需至少命中 1 个关键词
       if (!best && !hay && list.length) best = list[0];
       if (best) {
         const extraNote = best.style_note ? `${best.style_note}。` : '';
         const customStyle = `${PALETTE_STYLE_PREFIX.replace(/色卡：$/, '')}${extraNote}色卡：${best.hex_colors.join('、')}`;
-        console.log(`${LOG_PREFIX} [色卡] 命中招牌库 ${best.id} (${best.name}) score=${bestScore}`);
+        console.log(`${LOG_PREFIX} [色卡] 命中招牌库 ${best.id} score=${bestScore}`);
         sendJson(res, 200, {
           ok: true,
           palette_id: best.id,
@@ -603,11 +863,19 @@ async function handleSakugaPalette(req, res) {
         return;
       }
     } catch (error) {
-      console.warn(`${LOG_PREFIX} [色卡] 读取招牌库跳过:`, error?.message ?? error);
+      console.warn(`${LOG_PREFIX} [色卡] 读取招牌库跳过:`, publicErrorMessage(error, '读取失败'));
     }
   }
 
-  const queryTags = mood && !baseTags.toLowerCase().includes(mood.toLowerCase()) ? `${baseTags} ${mood}` : baseTags;
+  // 默认未命中: 只用本地兜底预设, 不发任何远程请求
+  if (!(PALETTE_REMOTE_ENABLED && !forceRandom)) {
+    console.log(`${LOG_PREFIX} [色卡] 招牌库未命中, 使用本地兜底预设 (远程抽取未开启)`);
+    sendJson(res, 200, buildFallbackPalette('curated_library_miss', baseTags));
+    return;
+  }
+
+  // 显式开启后也只允许固定白名单标签, 用户 mood/reason/自由 tags/正文一律不外发
+  const queryTags = baseTags;
 
   let tmpDir = null;
   try {
@@ -624,7 +892,7 @@ async function handleSakugaPalette(req, res) {
           break;
         }
       } catch (error) {
-        console.warn(`${LOG_PREFIX} [色卡] 检索失败 (${q}):`, error?.message ?? error);
+        console.warn(`${LOG_PREFIX} [色卡] 检索失败 (${q}):`, publicErrorMessage(error, '检索失败'));
       }
     }
     if (!candidates.length) throw new Error('没有符合条件的 mp4 候选 (<=8MB)');
@@ -658,19 +926,19 @@ async function handleSakugaPalette(req, res) {
         return;
       } catch (error) {
         lastErr = error;
-        console.warn(`${LOG_PREFIX} [色卡] post=${post.id} 抽取失败, 换下一个:`, error?.message ?? error);
+        console.warn(`${LOG_PREFIX} [色卡] post=${Number(post.id) || '?'} 抽取失败, 换下一个:`, publicErrorMessage(error, '抽取失败'));
       }
     }
     throw lastErr ?? new Error('所有候选均抽取失败');
   } catch (error) {
-    console.warn(`${LOG_PREFIX} [色卡] 实抽失败, 使用兜底预设:`, error?.message ?? error);
-    sendJson(res, 200, buildFallbackPalette(error?.message ?? error, queryTags));
+    console.warn(`${LOG_PREFIX} [色卡] 实抽失败, 使用兜底预设:`, publicErrorMessage(error, '抽取失败'));
+    sendJson(res, 200, buildFallbackPalette('remote_extract_failed', queryTags));
   } finally {
     if (tmpDir) {
       try {
         await fsp.rm(tmpDir, { recursive: true, force: true });
       } catch (error) {
-        console.warn(`${LOG_PREFIX} [色卡] 清理临时目录失败:`, error?.message ?? error);
+        console.warn(`${LOG_PREFIX} [色卡] 清理临时目录失败:`, publicErrorMessage(error, '清理失败'));
       }
     }
   }
@@ -755,19 +1023,15 @@ async function handlePosesQuery(req, res, queryStr) {
       items: copy.slice(0, limit),
     });
   } catch (error) {
-    sendJson(res, 500, { ok: false, error: 'poses_query_failed', message: String(error?.message ?? error) });
+    sendJson(res, 500, { ok: false, error: 'poses_query_failed', message: publicErrorMessage(error, '姿势库查询失败') });
   }
 }
 
 async function handleGenerateImage(req, res, isDryQuery) {
   const startedAt = Date.now();
-  let body;
-  try {
-    body = await readJsonBody(req);
-  } catch (error) {
-    sendJson(res, 400, { ok: false, error: 'invalid_json', message: String(error?.message ?? error) });
-    return;
-  }
+  const read = await readJsonBodyOrReject(req, res);
+  if (!read.ok) return;
+  const body = read.body;
 
   const promptText = String(body?.prompt ?? '').trim();
   const subjectText = String(body?.subject ?? '').trim();
@@ -834,7 +1098,7 @@ async function handleGenerateImage(req, res, isDryQuery) {
       );
     }
   } catch (error) {
-    console.warn(`${LOG_PREFIX} 解析角色参考图跳过:`, error?.message ?? error);
+    console.warn(`${LOG_PREFIX} 解析角色参考图跳过:`, publicErrorMessage(error, '读取失败'));
   }
 
   try {
@@ -852,7 +1116,7 @@ async function handleGenerateImage(req, res, isDryQuery) {
       );
     }
   } catch (error) {
-    console.warn(`${LOG_PREFIX} 解析服装参考图跳过:`, error?.message ?? error);
+    console.warn(`${LOG_PREFIX} 解析服装参考图跳过:`, publicErrorMessage(error, '读取失败'));
   }
 
   // 可选姿势与镜头参考图；参考图总数不得超过 3 张。
@@ -866,7 +1130,7 @@ async function handleGenerateImage(req, res, isDryQuery) {
         );
       }
     } catch (error) {
-      console.warn(`${LOG_PREFIX} 解析姿势参考图跳过:`, error?.message ?? error);
+      console.warn(`${LOG_PREFIX} 解析姿势参考图跳过:`, publicErrorMessage(error, '读取失败'));
     }
   }
 
@@ -999,7 +1263,8 @@ async function handleGenerateImage(req, res, isDryQuery) {
       }
       const txt = await resp.text();
       if (!resp.ok) {
-        const err = new Error(`上游返回 HTTP ${resp.status}: ${txt.slice(0, 300)}`);
+        // 上游原始错误只留在本地日志里（脱敏），不回传前端
+        const err = new Error(`上游返回 HTTP ${resp.status}: ${redactSecrets(txt).slice(0, 300)}`);
         err.status = resp.status;
         throw err;
       }
@@ -1012,18 +1277,19 @@ async function handleGenerateImage(req, res, isDryQuery) {
       // chatgpt2api 偶发技术错误常包成 400 content_policy_violation, 也值得原地重试 1 次 (429 绝不重试)
       const retryable = st === undefined || st >= 500 || (st === 400 && /技术错误|暂时没能成功|content_policy_violation/i.test(msg));
       if (attempt === 2 || !retryable) break;
-      console.warn(`${LOG_PREFIX} [出图] 第 ${attempt} 次失败, 5s 后重试:`, msg);
+      console.warn(`${LOG_PREFIX} [出图] 第 ${attempt} 次失败, 5s 后重试:`, publicErrorMessage(error, '上游请求失败'));
       await new Promise(resolve => setTimeout(resolve, 5000));
     }
   }
 
   if (!upstreamJson?.data?.[0]) {
     const status = lastErr?.status >= 400 && lastErr?.status < 500 ? lastErr.status : 502;
+    console.warn(`${LOG_PREFIX} [出图] 失败:`, publicErrorMessage(lastErr, '上游未返回图片数据'));
     sendJson(res, status, {
       ok: false,
       status,
       error: 'image_generation_failed',
-      message: String(lastErr?.message ?? '上游未返回图片数据').slice(0, 400),
+      message: publicErrorMessage(lastErr, '上游未返回图片数据'),
     });
     return;
   }
@@ -1033,15 +1299,21 @@ async function handleGenerateImage(req, res, isDryQuery) {
   try {
     if (item.b64_json) {
       imgBuf = Buffer.from(item.b64_json, 'base64');
+      if (imgBuf.length > MAX_DOWNLOAD_BYTES) throw Object.assign(new Error('图片超过体积上限'), { status: 413 });
     } else if (item.url) {
-      const dl = await fetch(item.url, { signal: AbortSignal.timeout(60_000) });
+      // 直链来自上游第三方服务: 只允许 http(s)，且实际读入大小卡上限
+      const url = String(item.url);
+      if (!isSafeRemoteUrl(url, { allowPrivate: true })) throw new Error('图片地址不受信任');
+      const dl = await fetch(url, { signal: AbortSignal.timeout(60_000) });
       if (!dl.ok) throw new Error(`下载图片失败 HTTP ${dl.status}`);
-      imgBuf = Buffer.from(await dl.arrayBuffer());
+      imgBuf = await readBodyLimited(dl, MAX_DOWNLOAD_BYTES);
     } else {
       throw new Error('响应缺少 b64_json 与 url');
     }
   } catch (error) {
-    sendJson(res, 502, { ok: false, error: 'image_download_failed', message: String(error?.message ?? error) });
+    const status = error?.status === 413 ? 413 : 502;
+    console.warn(`${LOG_PREFIX} [出图] 取回图片失败:`, publicErrorMessage(error, '下载失败'));
+    sendJson(res, status, { ok: false, error: status === 413 ? 'image_too_large' : 'image_download_failed', message: publicErrorMessage(error, '图片下载失败') });
     return;
   }
 
@@ -1049,13 +1321,14 @@ async function handleGenerateImage(req, res, isDryQuery) {
   const now = new Date();
   const pad = n => String(n).padStart(2, '0');
   const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-  const filename = `${stamp}_f${floorNum}_s${swipeNum}.png`;
+  // 同秒同楼同 swipe 的并发机位要有独立文件名，避免后写覆盖先写（与 TTS 的 UUID 规则一致）
+  const filename = `${stamp}_f${floorNum}_s${swipeNum}_${crypto.randomUUID().replace(/-/g, '')}.png`;
   const outPath = path.join(OUT_DIRECTOR_DIR, filename);
-  await fsp.writeFile(outPath, imgBuf);
+  await fsp.writeFile(outPath, imgBuf, { flag: 'wx' });
 
   const elapsedMs = Date.now() - startedAt;
-  const reqHost = String(req.headers?.host || `localhost:${PORT}`);
-  const publicUrl = `http://${reqHost}/out/director/${encodeURIComponent(filename)}`;
+  // 绝对地址只由受信任配置/已验证的 Origin 推导，绝不直接信任 Host 头
+  const publicUrl = `${resolveBaseUrl(req)}/out/director/${encodeURIComponent(filename)}`;
   console.log(`${LOG_PREFIX} [出图] 完成 → ${filename} (${(imgBuf.length / 1024).toFixed(0)} KB, ${(elapsedMs / 1000).toFixed(1)}s)`);
   sendJson(res, 200, {
     ok: true,
@@ -1071,27 +1344,21 @@ async function handleGenerateImage(req, res, isDryQuery) {
 // 静态文件
 // ---------------------------------------------------------------------------
 
+/** 只发布单个普通文件；目录一律 404（不再有整树静态兜底，也不会自动补 index.html） */
 async function serveFile(req, res, filePath) {
   let stat;
   try {
     stat = await fsp.stat(filePath);
   } catch {
-    sendText(res, 404, `404 找不到：${path.basename(filePath)}`);
-    return;
-  }
-  if (stat.isDirectory()) {
-    const indexFile = path.join(filePath, 'index.html');
-    try {
-      const indexStat = await fsp.stat(indexFile);
-      if (indexStat.isFile()) return serveFile(req, res, indexFile);
-    } catch {
-      /* 没有 index.html */
-    }
-    sendText(res, 404, '404 这是一个目录，且没有 index.html');
+    sendText(res, 404, '404 找不到该资源');
     return;
   }
   if (!stat.isFile()) {
-    sendText(res, 404, '404 不是普通文件');
+    sendText(res, 404, '404 该路径不对外');
+    return;
+  }
+  if (stat.size > MAX_STATIC_BYTES) {
+    sendText(res, 413, '413 资源过大');
     return;
   }
 
@@ -1099,6 +1366,7 @@ async function serveFile(req, res, filePath) {
     'Content-Type': mimeOf(filePath),
     'Content-Length': stat.size,
     'Last-Modified': new Date(stat.mtimeMs).toUTCString(),
+    'Content-Disposition': 'inline',
   });
   if (req.method === 'HEAD') {
     res.writeHead(200, headers);
@@ -1108,7 +1376,7 @@ async function serveFile(req, res, filePath) {
   res.writeHead(200, headers);
   const stream = fs.createReadStream(filePath);
   stream.on('error', error => {
-    console.error(`${LOG_PREFIX} 读文件失败 ${filePath}:`, error.message);
+    console.error(`${LOG_PREFIX} 读文件失败:`, publicErrorMessage(error, '读取失败'));
     res.destroy(error);
   });
   stream.pipe(res);
@@ -1195,7 +1463,7 @@ async function searchViaChksz(query, fallbackTitle, fallbackArtist) {
 }
 
 /** 上游不可用时的本地兜底: 从 out/bgm/ 按文件名匹配或取可用音频 */
-async function fallbackLocalBgm(query, reqHost) {
+async function fallbackLocalBgm(query, baseUrl) {
   try {
     if (!fs.existsSync(LOCAL_BGM_DIR)) return null;
     const files = (await fsp.readdir(LOCAL_BGM_DIR)).filter(f => /\.(mp3|ogg|wav|m4a)$/i.test(f));
@@ -1207,7 +1475,7 @@ async function fallbackLocalBgm(query, reqHost) {
       id: `local:${hit}`,
       title: hit.replace(/\.[^.]+$/, ''),
       artist: '本地曲库',
-      url: `http://${reqHost}/out/bgm/${encodeURIComponent(hit)}`,
+      url: `${baseUrl}/out/bgm/${encodeURIComponent(hit)}`,
       query,
       cached: false,
       source: 'local_fallback',
@@ -1263,7 +1531,7 @@ async function handleBgmCandidates(req, res, queryStr) {
   try {
     lib = JSON.parse(await fsp.readFile(BGM_PLAYLISTS_JSON, 'utf8'));
   } catch (error) {
-    sendJson(res, 500, { ok: false, error: 'playlists_read_failed', message: String(error?.message ?? error) });
+    sendJson(res, 500, { ok: false, error: 'playlists_read_failed', message: publicErrorMessage(error, '读取歌单配置失败') });
     return;
   }
   const playlists = Array.isArray(lib?.playlists) ? lib.playlists : [];
@@ -1307,7 +1575,7 @@ async function handleBgmCandidates(req, res, queryStr) {
       );
       const j = await resp.json().catch(() => ({}));
       if ([401, 402, 403, 429].includes(resp.status)) {
-        sendJson(res, resp.status, { ok: false, error: 'chksz_playlist_limited', message: String(j?.msg || `HTTP ${resp.status}`) });
+        sendJson(res, resp.status, { ok: false, error: 'chksz_playlist_limited', message: '音乐服务额度受限或不可用' });
         return;
       }
       const rawTracks = Array.isArray(j?.data?.tracks) ? j.data.tracks : [];
@@ -1327,7 +1595,7 @@ async function handleBgmCandidates(req, res, queryStr) {
       playlistTracksCache.set(pid, cached);
       console.log(`${LOG_PREFIX} [歌单] 已缓存 《${cached.name}》(${tracks.length} 首)`);
     } catch (error) {
-      sendJson(res, 502, { ok: false, error: 'playlist_fetch_failed', message: String(error?.message ?? error).slice(0, 240) });
+      sendJson(res, 502, { ok: false, error: 'playlist_fetch_failed', message: publicErrorMessage(error, '歌单拉取失败') });
       return;
     }
   }
@@ -1350,13 +1618,9 @@ async function handleBgmCandidates(req, res, queryStr) {
 }
 
 async function handleBgmSearch(req, res) {
-  let body;
-  try {
-    body = await readJsonBody(req);
-  } catch (error) {
-    sendJson(res, 400, { ok: false, error: 'invalid_json', message: String(error?.message ?? error) });
-    return;
-  }
+  const read = await readJsonBodyOrReject(req, res);
+  if (!read.ok) return;
+  const body = read.body;
   const songId = String(body?.song_id ?? '').trim();
   const title = String(body?.title ?? '').trim();
   const artist = String(body?.artist ?? '').trim();
@@ -1367,7 +1631,7 @@ async function handleBgmSearch(req, res) {
     return;
   }
 
-  const reqHost = String(req.headers?.host || `localhost:${PORT}`);
+  const baseUrl = resolveBaseUrl(req);
   const cacheKey = songId ? `id:${songId}` : query.toLowerCase();
   const cached = bgmCache.get(cacheKey);
   if (cached && Date.now() - cached.at < BGM_CACHE_TTL_MS) {
@@ -1390,7 +1654,7 @@ async function handleBgmSearch(req, res) {
     sendJson(res, 200, picked);
   } catch (error) {
     if (!error?.fatal) {
-      const localHit = await fallbackLocalBgm(query, reqHost);
+      const localHit = await fallbackLocalBgm(query, baseUrl);
       if (localHit) {
         console.log(`${LOG_PREFIX} [BGM] 上游不可用，已回退本地曲库: ${localHit.title}`);
         sendJson(res, 200, localHit);
@@ -1398,9 +1662,9 @@ async function handleBgmSearch(req, res) {
       }
     }
     const status = [401, 402, 403, 429, 503].includes(error?.status) ? error.status : 502;
-    const safeMsg = redactSecrets(error?.message ?? error).slice(0, 240);
-    console.warn(`${LOG_PREFIX} [BGM] 搜歌失败 (${query}):`, safeMsg);
-    sendJson(res, status, { ok: false, status, error: 'bgm_search_failed', message: safeMsg });
+    // 日志与响应都不透传上游原始错误/查询原文详情
+    console.warn(`${LOG_PREFIX} [BGM] 搜歌失败:`, publicErrorMessage(error, '搜歌失败'));
+    sendJson(res, status, { ok: false, status, error: 'bgm_search_failed', message: publicErrorMessage(error, '搜歌失败') });
   }
 }
 
@@ -1429,13 +1693,9 @@ async function buildJudgeStripDataUrl(absPaths) {
 
 /** 三机位视觉裁判：通过已配置的多模态服务选出候选。 */
 async function handleJudgeShots(req, res) {
-  let body;
-  try {
-    body = await readJsonBody(req);
-  } catch (error) {
-    sendJson(res, 400, { ok: false, error: 'invalid_json', message: String(error?.message ?? error) });
-    return;
-  }
+  const read = await readJsonBodyOrReject(req, res);
+  if (!read.ok) return;
+  const body = read.body;
   const subject = String(body?.subject ?? '').trim();
   const rawFiles = Array.isArray(body?.filenames) ? body.filenames.map(x => String(x ?? '').trim()).filter(Boolean) : [];
   const camNames = Array.isArray(body?.cam_names) ? body.cam_names.map(x => String(x ?? '').trim()) : [];
@@ -1445,14 +1705,18 @@ async function handleJudgeShots(req, res) {
   }
 
   const validFiles = [];
-  for (const fn of rawFiles.slice(0, 3)) {
-    if (!/^[A-Za-z0-9._-]+$/.test(fn)) continue;
+  // 过滤后保留原始下标：淘汰一张也不能让机位名错位
+  for (let srcIdx = 0; srcIdx < rawFiles.length && validFiles.length < 3; srcIdx++) {
+    const fn = rawFiles[srcIdx];
+    if (typeof fn !== 'string' || !/^[A-Za-z0-9._-]+$/.test(fn)) continue;
     const abs = path.resolve(OUT_DIRECTOR_DIR, fn);
     if (!abs.startsWith(OUT_DIRECTOR_DIR + path.sep) || !fs.existsSync(abs)) continue;
-    validFiles.push({ fn, abs });
+    if (!fs.statSync(abs).isFile()) continue;
+    validFiles.push({ fn, abs, srcIdx, cam: camNames[srcIdx] ?? '' });
   }
   if (validFiles.length < 2) {
-    sendJson(res, 200, { ok: true, winner: 0, fallback: true, reason: '有效本地图不足 2 张，默认第 1 张' });
+    const winner = validFiles.length === 1 ? validFiles[0].srcIdx : 0;
+    sendJson(res, 200, { ok: true, winner, fallback: true, reason: '有效本地图不足 2 张，默认第 1 张' });
     return;
   }
 
@@ -1460,7 +1724,7 @@ async function handleJudgeShots(req, res) {
   try {
     apiKey = await readLocalImageKey();
   } catch {
-    sendJson(res, 200, { ok: true, winner: 0, fallback: true, reason: '缺少本机密钥，默认第 1 张' });
+    sendJson(res, 200, { ok: true, winner: validFiles[0].srcIdx, fallback: true, reason: '缺少本机密钥，默认第 1 张' });
     return;
   }
 
@@ -1468,7 +1732,7 @@ async function handleJudgeShots(req, res) {
     const tJudge = Date.now();
     const stripUrl = await buildJudgeStripDataUrl(validFiles.map(v => v.abs));
     const labelsText = validFiles
-      .map((v, i) => `编号 ${i}（从左到右第 ${i + 1} 格${camNames[i] ? `，机位: ${camNames[i]}` : ''}）`)
+      .map((v, i) => `编号 ${i}（从左到右第 ${i + 1} 格${v.cam ? `，机位: ${v.cam}` : ''}）`)
       .join('；');
     const content = [
       {
@@ -1485,7 +1749,7 @@ async function handleJudgeShots(req, res) {
       content.push({ type: 'image_url', image_url: { url: stripUrl } });
     } else {
       for (let i = 0; i < validFiles.length; i++) {
-        const label = camNames[i] ? `（机位 ${i}: ${camNames[i]}）` : `（图 ${i}）`;
+        const label = validFiles[i].cam ? `（机位 ${i}: ${validFiles[i].cam}）` : `（图 ${i}）`;
         content.push({ type: 'text', text: label });
         content.push({ type: 'image_url', image_url: { url: await fileToJudgeJpegDataUrl(validFiles[i].abs) } });
       }
@@ -1510,7 +1774,9 @@ async function handleJudgeShots(req, res) {
       });
       if (!resp.ok) {
         const errText = await resp.text().catch(() => '');
-        throw new Error(`HTTP ${resp.status} (${modelToUse}): ${errText.slice(0, 200)}`);
+        const err = new Error(`HTTP ${resp.status} (${modelToUse}): ${redactSecrets(errText).slice(0, 200)}`);
+        err.status = resp.status;
+        throw err;
       }
       const reader = resp.body?.getReader();
       const decoder = new TextDecoder();
@@ -1551,13 +1817,17 @@ async function handleJudgeShots(req, res) {
     if (!m) throw new Error(`模型未返回有效 JSON (chunks=${rawChunkCount}, firstByte=${firstByteMs}ms, reply=${reply.slice(0, 120)})`);
     const parsed = JSON.parse(m[0]);
     const w = Number(parsed?.winner);
-    const winner = Number.isInteger(w) && w >= 0 && w < validFiles.length ? w : 0;
+    // 模型返回的是“第几张候选”的序号，必须映射回原始下标
+    const idx = Number.isInteger(w) && w >= 0 && w < validFiles.length ? w : 0;
+    const winner = validFiles[idx].srcIdx;
     const reason = String(parsed?.reason ?? '综合画质与构图最佳').trim().slice(0, 60);
-    console.log(`${LOG_PREFIX} [视觉裁判] (${modelToUse}) 选出机位 ${winner}/${validFiles.length} (${camNames[winner] || validFiles[winner].fn}) in ${Date.now() - tJudge}ms (firstByte=${firstByteMs}ms): ${reason}`);
+    console.log(
+      `${LOG_PREFIX} [视觉裁判] (${modelToUse}) 选出机位 ${winner}/${rawFiles.length} (${validFiles[idx].cam || validFiles[idx].fn}) in ${Date.now() - tJudge}ms (firstByte=${firstByteMs}ms): ${reason}`,
+    );
     sendJson(res, 200, { ok: true, winner, reason, model: modelToUse, fallback: false });
   } catch (error) {
-    console.warn(`${LOG_PREFIX} [视觉裁判] 降级默认第 1 张:`, error?.message ?? error);
-    sendJson(res, 200, { ok: true, winner: 0, fallback: true, reason: '自动精选首位' });
+    console.warn(`${LOG_PREFIX} [视觉裁判] 降级默认第 1 张:`, publicErrorMessage(error, '裁判失败'));
+    sendJson(res, 200, { ok: true, winner: validFiles[0].srcIdx, fallback: true, reason: '自动精选首位' });
   }
 }
 
@@ -1651,13 +1921,9 @@ async function resolveVoiceForCharacter(character) {
 /** POST /api/tts: 角色短台词语音提示音（豆包 seed-tts-2.0，<1s 极速合成 MP3） */
 async function handleTtsSpeak(req, res) {
   const startedAt = Date.now();
-  let body;
-  try {
-    body = await readJsonBody(req);
-  } catch (error) {
-    sendJson(res, 400, { ok: false, error: 'invalid_json', message: String(error?.message ?? error) });
-    return;
-  }
+  const read = await readJsonBodyOrReject(req, res);
+  if (!read.ok) return;
+  const body = read.body;
   const line = String(body?.line ?? body?.text ?? '').trim().slice(0, 80);
   const character = String(body?.character ?? '').trim();
   const floorNum = Number.isFinite(Number(body?.floor)) ? Number(body.floor) : 0;
@@ -1704,7 +1970,7 @@ async function handleTtsSpeak(req, res) {
       signal: AbortSignal.timeout(20_000),
     });
     const raw = await resp.text();
-    if (!resp.ok) throw new Error(`豆包 TTS 返回 HTTP ${resp.status}`);
+    if (!resp.ok) throw Object.assign(new Error(`豆包 TTS 返回 HTTP ${resp.status}`), { status: resp.status });
     const chunks = [];
     let apiErr = '';
     for (const row of raw.split(/\r?\n/)) {
@@ -1730,14 +1996,14 @@ async function handleTtsSpeak(req, res) {
     // 同楼同 swipe 可在同一秒产生多句台词；每条已返回的 URL 都必须始终指向最初的音频。
     const filename = `${stamp}_f${floorNum}_s${swipeNum}_${requestId}.mp3`;
     await fsp.writeFile(path.join(OUT_TTS_DIR, filename), mp3Buf, { flag: 'wx' });
-    const reqHost = String(req.headers?.host || `localhost:${PORT}`);
-    const audioUrl = `http://${reqHost}/out/director/tts/${encodeURIComponent(filename)}`;
+    // 回环 + 无 Origin（tests/director-regression/tts.mjs 直接 fetch）也必须拿到绝对地址
+    const audioUrl = `${resolveBaseUrl(req)}/out/director/tts/${encodeURIComponent(filename)}`;
     const elapsedMs = Date.now() - startedAt;
-    console.log(`${LOG_PREFIX} [TTS] ${characterId} (${voiceId}) "${line.slice(0, 18)}" → ${filename} (${(mp3Buf.length / 1024).toFixed(0)}KB, ${elapsedMs}ms)`);
+    console.log(`${LOG_PREFIX} [TTS] ${characterId} → ${filename} (${(mp3Buf.length / 1024).toFixed(0)}KB, ${elapsedMs}ms)`);
     sendJson(res, 200, { ok: true, audio_url: audioUrl, filename, voice: voiceId, character: characterId, elapsed_ms: elapsedMs });
   } catch (error) {
-    console.warn(`${LOG_PREFIX} [TTS] 合成失败:`, error?.message ?? error);
-    sendJson(res, 502, { ok: false, error: 'tts_failed', message: String(error?.message ?? error).slice(0, 200) });
+    console.warn(`${LOG_PREFIX} [TTS] 合成失败:`, publicErrorMessage(error, '合成失败'));
+    sendJson(res, 502, { ok: false, error: 'tts_failed', message: publicErrorMessage(error, '语音合成失败') });
   }
 }
 
@@ -1761,7 +2027,7 @@ async function handleBridgeProxy(req, res) {
     }
     rawBody = Buffer.concat(chunks).toString('utf8');
   } catch (error) {
-    sendJson(res, 400, { ok: false, error: 'invalid_body', message: String(error?.message ?? error) });
+    sendJson(res, 400, { ok: false, error: 'invalid_body', message: publicErrorMessage(error, '请求体读取失败') });
     return;
   }
 
@@ -1783,14 +2049,184 @@ async function handleBridgeProxy(req, res) {
     );
     res.end(buf);
   } catch (error) {
-    sendJson(res, 502, { ok: false, error: 'bridge_proxy_failed', message: String(error?.message ?? error).slice(0, 300) });
+    console.error(`${LOG_PREFIX} [bridge] 转发失败:`, publicErrorMessage(error, '导演桥转发失败'));
+    sendJson(res, 502, { ok: false, error: 'bridge_proxy_failed', message: publicErrorMessage(error, '导演桥转发失败') });
   }
 }
 
+// ---------------------------------------------------------------------------
+// 付费请求并发与频率限制（3 机位 + 17 项门禁也要留余量；结束时务必释放）
+// ---------------------------------------------------------------------------
+
+const EXPENSIVE_LIMITS = {
+  '/api/bridge': { concurrency: 8, perMinute: 60 },
+  '/api/generate-image': { concurrency: 6, perMinute: 40 },
+  '/api/judge-shots': { concurrency: 4, perMinute: 40 },
+  '/api/tts': { concurrency: 8, perMinute: 120 },
+  '/api/sakuga-palette': { concurrency: 2, perMinute: 20 },
+  '/api/bgm-search': { concurrency: 4, perMinute: 40 },
+  '/api/bgm-candidates': { concurrency: 4, perMinute: 60 },
+};
+const rateState = new Map(); // pathname -> { inFlight, hits: number[] }
+
+function rateGate(pathname) {
+  const limits = EXPENSIVE_LIMITS[pathname];
+  if (!limits) return { ok: true, release: () => {} };
+  let state = rateState.get(pathname);
+  if (!state) {
+    state = { inFlight: 0, hits: [] };
+    rateState.set(pathname, state);
+  }
+  const now = Date.now();
+  state.hits = state.hits.filter(t => now - t < 60_000);
+  if (state.inFlight >= limits.concurrency) return { ok: false, status: 429, error: 'too_many_in_flight' };
+  if (state.hits.length >= limits.perMinute) return { ok: false, status: 429, error: 'rate_limited' };
+  state.inFlight++;
+  state.hits.push(now);
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    state.inFlight = Math.max(0, state.inFlight - 1);
+  };
+  // 连接异常中断也要释放 in-flight
+  return { ok: true, release };
+}
+
+// ---------------------------------------------------------------------------
+// 色卡库保存：进程内串行 + 完整校验 + 同目录临时文件 rename
+// ---------------------------------------------------------------------------
+
+const HEX_RE = /^#[0-9A-Fa-f]{6}$/;
+const PALETTE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_PALETTE_COLORS = 12;
+const MIN_PALETTE_COLORS = 3;
+
+function normalizePaletteEntry(item) {
+  const id = String(item?.id ?? '').trim();
+  if (!PALETTE_ID_RE.test(id)) return { error: 'id 只允许 1-64 位字母数字下划线或短横线' };
+  const rawHex = Array.isArray(item?.hex_colors) ? item.hex_colors : [];
+  const hex = rawHex.map(x => String(x ?? '').trim().toUpperCase()).filter(Boolean);
+  if (hex.length < MIN_PALETTE_COLORS) return { error: `hex_colors 至少 ${MIN_PALETTE_COLORS} 个` };
+  if (hex.length > MAX_PALETTE_COLORS) return { error: `hex_colors 最多 ${MAX_PALETTE_COLORS} 个` };
+  if (!hex.every(h => HEX_RE.test(h))) return { error: 'hex_colors 必须是 #RRGGBB' };
+  const name = String(item?.name ?? id).trim();
+  if (!name || name.length > 80) return { error: 'name 长度需在 1-80 之间' };
+  const moods = (Array.isArray(item?.moods) ? item.moods : [])
+    .map(x => String(x ?? '').trim())
+    .filter(Boolean);
+  if (moods.length > 20) return { error: 'moods 最多 20 个' };
+  if (moods.some(m => m.length > 24)) return { error: 'moods 单项最长 24 字' };
+  const styleNote = String(item?.style_note ?? '').trim();
+  if (styleNote.length > 400) return { error: 'style_note 最长 400 字' };
+  const provenance =
+    item?.provenance && typeof item.provenance === 'object' && !Array.isArray(item.provenance)
+      ? item.provenance
+      : { source: 'user_saved' };
+  if (JSON.stringify(provenance).length > 4000) return { error: 'provenance 过大' };
+  return { entry: { id, name, moods, hex_colors: hex, style_note: styleNote, provenance } };
+}
+
+let palettesSaveChain = Promise.resolve();
+
+/** 串行化：进程内同一时刻只有一个读改写 */
+function withPalettesLock(task) {
+  const run = palettesSaveChain.then(task, task);
+  palettesSaveChain = run.catch(() => {});
+  return run;
+}
+
+/** 同目录临时文件写入后 rename 替换，失败必清临时文件 */
+async function writeFileAtomic(targetPath, data) {
+  const dir = path.dirname(targetPath);
+  const tmpPath = path.join(dir, `.${path.basename(targetPath)}.${crypto.randomUUID()}.tmp`);
+  try {
+    await fsp.writeFile(tmpPath, data, { encoding: 'utf8', flag: 'wx' });
+    await fsp.rename(tmpPath, targetPath);
+  } catch (error) {
+    await fsp.rm(tmpPath, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+async function handlePalettesSave(req, res, body) {
+  const normalized = normalizePaletteEntry(body);
+  if (normalized.error) {
+    sendJson(res, 400, { ok: false, error: 'bad_palette', message: normalized.error });
+    return;
+  }
+  const entry = normalized.entry;
+  await withPalettesLock(async () => {
+    try {
+      let lib;
+      try {
+        lib = JSON.parse(await fsp.readFile(PALETTES_JSON, 'utf8'));
+      } catch {
+        lib = { version: 1, palettes: [] };
+      }
+      if (!lib || typeof lib !== 'object' || Array.isArray(lib)) lib = { version: 1, palettes: [] };
+      const list = Array.isArray(lib.palettes) ? lib.palettes : [];
+      if (list.length > 200 && !list.some(p => p?.id === entry.id)) {
+        sendJson(res, 400, { ok: false, error: 'palette_library_full', message: '色卡库已满（上限 200 套）' });
+        return;
+      }
+      const idx = list.findIndex(p => p?.id === entry.id);
+      if (idx >= 0) list[idx] = entry;
+      else list.push(entry);
+      lib.palettes = list;
+      lib.updated_at = new Date().toISOString().slice(0, 10);
+      await writeFileAtomic(PALETTES_JSON, JSON.stringify(lib, null, 2) + '\n');
+      console.log(`${LOG_PREFIX} [色卡] 已保存 ${entry.id}（共 ${list.length} 套）`);
+      sendJson(res, 200, { ok: true, count: list.length, saved: entry });
+    } catch (error) {
+      console.error(`${LOG_PREFIX} [色卡] 保存失败:`, publicErrorMessage(error, '保存失败'));
+      sendJson(res, 500, { ok: false, error: 'palettes_save_failed', message: publicErrorMessage(error, '保存色卡失败') });
+    }
+  });
+}
+
+/** 图片型只读资源（浏览器 <img>/<audio> 直接加载，不带自定义头） */
+const READABLE_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif']);
+const READABLE_AUDIO_EXTS = new Set(['.mp3', '.ogg', '.wav', '.m4a']);
+
+async function serveReadableMedia(req, res, rootDir, relPath, exts) {
+  const real = await resolveRealInside(rootDir, relPath);
+  if (!real) {
+    sendText(res, 404, '404 该路径不对外');
+    return;
+  }
+  if (!exts.has(path.extname(real).toLowerCase())) {
+    sendText(res, 404, '404 该类型不对外');
+    return;
+  }
+  if (isDenied(real, rootDir)) {
+    sendText(res, 404, '404 该路径不对外');
+    return;
+  }
+  await serveFile(req, res, real);
+}
+
 async function handle(req, res) {
+  const trusted = isTrustedRequest(req);
+  const origin = String(req.headers?.origin || '')
+    .trim()
+    .replace(/\/+$/, '');
+  /** 只在来源受信任时回显 ACAO，否则一律不给跨源头 */
+  const corsOrigin = trusted && origin ? origin : null;
+  if (corsOrigin) res.setHeader('Access-Control-Allow-Origin', corsOrigin);
+
   if (req.method === 'OPTIONS') {
-    res.writeHead(204, baseHeaders());
+    if (!trusted) {
+      sendText(res, 403, '403 来源不受信任');
+      return;
+    }
+    res.writeHead(204, baseHeaders(corsOrigin ? { 'Access-Control-Allow-Origin': corsOrigin } : {}));
     res.end();
+    return;
+  }
+
+  if (!trusted) {
+    sendText(res, 403, '403 来源不受信任');
     return;
   }
 
@@ -1798,6 +2234,43 @@ async function handle(req, res) {
   const queryAt = rawUrl.indexOf('?');
   const pathname = queryAt === -1 ? rawUrl : rawUrl.slice(0, queryAt);
   const queryStr = queryAt === -1 ? '' : rawUrl.slice(queryAt + 1);
+
+  const isApi = pathname === '/api' || pathname.startsWith('/api/');
+  // token 只认请求头，绝不做 URL 参数；/api/ 全部要求，OPTIONS 已在上面单独放行
+  if (DIRECTOR_TOKEN && isApi) {
+    const provided = req.headers['x-director-token'];
+    if (!safeEqual(Array.isArray(provided) ? provided[0] : provided, DIRECTOR_TOKEN)) {
+      sendJson(res, 401, { ok: false, error: 'unauthorized', message: '缺少或错误的 X-Director-Token' });
+      return;
+    }
+  }
+
+  if (isApi) {
+    const gate = rateGate(pathname);
+    if (!gate.ok) {
+      sendJson(res, gate.status, { ok: false, error: gate.error, message: '并发或频率超限，请稍后重试' });
+      return;
+    }
+    res.on('close', gate.release);
+    res.on('finish', gate.release);
+    try {
+      await handleApi(req, res, pathname, queryStr, corsOrigin);
+    } finally {
+      gate.release();
+    }
+    return;
+  }
+
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    sendText(res, 405, '405 只支持 GET / HEAD / POST(/api/...)');
+    return;
+  }
+
+  await handleStatic(req, res, pathname);
+}
+
+async function handleApi(req, res, pathname, queryStr, corsOrigin) {
+  const extra = corsOrigin ? { 'Access-Control-Allow-Origin': corsOrigin } : {};
 
   if (req.method === 'POST' && pathname === '/api/bridge') {
     await handleBridgeProxy(req, res);
@@ -1852,108 +2325,120 @@ async function handle(req, res) {
   if (req.method === 'GET' && pathname === '/api/palettes') {
     try {
       const lib = JSON.parse(await fsp.readFile(PALETTES_JSON, 'utf8'));
-      sendJson(res, 200, { ok: true, count: (lib.palettes || []).length, ...lib });
+      sendJson(res, 200, { ok: true, count: (lib.palettes || []).length, ...lib }, extra);
     } catch (error) {
-      sendJson(res, 500, { ok: false, error: 'palettes_read_failed', message: String(error?.message ?? error) });
+      sendJson(res, 500, { ok: false, error: 'palettes_read_failed', message: publicErrorMessage(error, '读取色卡库失败') });
     }
     return;
   }
 
   if (req.method === 'POST' && pathname === '/api/palettes/save') {
-    try {
-      const item = await readJsonBody(req);
-      const hex = Array.isArray(item?.hex_colors) ? item.hex_colors.map(x => String(x).trim()).filter(Boolean) : [];
-      if (!item?.id || !hex.length) {
-        sendJson(res, 400, { ok: false, error: 'bad_palette', message: '需要 id 与非空 hex_colors' });
-        return;
-      }
-      const lib = JSON.parse(await fsp.readFile(PALETTES_JSON, 'utf8'));
-      const list = Array.isArray(lib.palettes) ? lib.palettes : [];
-      const entry = {
-        id: String(item.id).trim(),
-        name: String(item.name || item.id).trim(),
-        moods: Array.isArray(item.moods) ? item.moods.map(x => String(x).trim()).filter(Boolean) : [],
-        hex_colors: hex,
-        style_note: String(item.style_note || '').trim(),
-        provenance: item.provenance || { source: 'user_saved' },
-      };
-      const idx = list.findIndex(p => p.id === entry.id);
-      if (idx >= 0) list[idx] = entry;
-      else list.push(entry);
-      lib.palettes = list;
-      lib.updated_at = new Date().toISOString().slice(0, 10);
-      await fsp.writeFile(PALETTES_JSON, JSON.stringify(lib, null, 2) + '\n', 'utf8');
-      sendJson(res, 200, { ok: true, count: list.length, saved: entry });
-    } catch (error) {
-      sendJson(res, 500, { ok: false, error: 'palettes_save_failed', message: String(error?.message ?? error) });
-    }
+    const read = await readJsonBodyOrReject(req, res);
+    if (!read.ok) return;
+    await handlePalettesSave(req, res, read.body);
     return;
   }
 
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
-    sendText(res, 405, '405 只支持 GET / HEAD / POST(/api/generate-image, /api/sakuga-palette)');
+  sendText(res, 404, '404 该接口不对外');
+}
+
+async function handleStatic(req, res, pathname) {
+  // —— /assets/ 探针（保留）
+  if (pathname === '/assets' || pathname === '/assets/') {
+    sendJson(res, 200, {
+      ok: true,
+      endpoints: ['/assets/wardrobe.json', '/assets/characters.json', '/assets/img/outfits/<file>.jpg', '/assets/img/characters/<角色>/四视图.png'],
+    });
     return;
   }
 
-  // —— 动态端点（必须在 /assets/ 静态之前）
-  const reqHost = String(req.headers?.host || `localhost:${PORT}`);
-  if (pathname === '/assets/wardrobe.json') {
-    try {
-      const payload = await readCachedCsvJson(WARDROBE_CSV, buildWardrobe);
-      sendJson(res, 200, { ...payload, image_base: `http://${reqHost}/assets/img/outfits/` });
-    } catch (error) {
-      console.error(`${LOG_PREFIX} 衣柜目录生成失败:`, error);
-      sendJson(res, 500, { error: 'wardrobe_csv_failed', message: String(error?.message ?? error) });
-    }
-    return;
-  }
-  if (pathname === '/assets/characters.json') {
-    try {
-      const payload = await readCachedCsvJson(CHARACTERS_CSV, buildCharacters);
-      sendJson(res, 200, { ...payload, image_base: `http://${reqHost}/assets/img/characters/` });
-    } catch (error) {
-      console.error(`${LOG_PREFIX} 角色库目录生成失败:`, error);
-      sendJson(res, 500, { error: 'characters_csv_failed', message: String(error?.message ?? error) });
-    }
-    return;
-  }
-
-  // —— /assets/ 只读静态树（严格白名单：只允许 /img/，绝不暴露 tools/.keys.json 等隐藏或脚本目录）
-  if (pathname === '/assets' || pathname.startsWith('/assets/')) {
-    const rel = pathname.slice('/assets'.length) || '/';
-    if (rel === '/' || rel === '') {
-      sendJson(res, 200, {
-        ok: true,
-        endpoints: ['/assets/wardrobe.json', '/assets/characters.json', '/assets/img/outfits/<file>.jpg', '/assets/img/characters/<角色>/四视图.png'],
-      });
+  // —— 动态素材目录：必须在通用 /assets/img/ 分支之前处理
+  if (pathname === '/assets/wardrobe.json' || pathname === '/assets/characters.json') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendText(res, 405, '405 只支持 GET / HEAD');
       return;
     }
-    const target = resolveSafe(ASSETS_ROOT, rel);
+    const baseUrl = resolveBaseUrl(req);
+    if (pathname === '/assets/wardrobe.json') {
+      try {
+        const payload = await readCachedCsvJson(WARDROBE_CSV, buildWardrobe);
+        sendJson(res, 200, { ...payload, image_base: `${baseUrl}/assets/img/outfits/` });
+      } catch (error) {
+        console.error(`${LOG_PREFIX} 衣柜目录生成失败:`, publicErrorMessage(error, '读取失败'));
+        sendJson(res, 500, { error: 'wardrobe_csv_failed', message: publicErrorMessage(error, '衣柜目录生成失败') });
+      }
+      return;
+    }
+    try {
+      const payload = await readCachedCsvJson(CHARACTERS_CSV, buildCharacters);
+      sendJson(res, 200, { ...payload, image_base: `${baseUrl}/assets/img/characters/` });
+    } catch (error) {
+      console.error(`${LOG_PREFIX} 角色库目录生成失败:`, publicErrorMessage(error, '读取失败'));
+      sendJson(res, 500, { error: 'characters_csv_failed', message: publicErrorMessage(error, '角色库目录生成失败') });
+    }
+    return;
+  }
+
+  // —— /assets/img/ 图片（只读，已上传图库不受影响；realpath 杜绝联接越界）
+  // 只接受 /assets/img/ 前缀；IMG_ROOT 本身已是 ASSETS_ROOT/img，所以要把这段前缀截掉再解析，否则会多一层 img。
+  if (pathname.startsWith('/assets/img/')) {
+    const rel = pathname.slice('/assets/img'.length) || '/';
+    const target = resolveSafe(IMG_ROOT, rel);
     if (!target) {
       sendText(res, 400, '400 非法路径');
       return;
     }
-    const imgRoot = path.resolve(ASSETS_ROOT, 'img');
-    const relParts = path.relative(ASSETS_ROOT, target).split(path.sep);
-    if (relParts[0]?.toLowerCase() !== 'img' || isDenied(target, ASSETS_ROOT) || !target.startsWith(imgRoot + path.sep)) {
+    const relParts = path.relative(IMG_ROOT, target).split(path.sep);
+    if (relParts.some(part => part.startsWith('.') || part.toUpperCase() === 'HANDOFF.MD')) {
       sendText(res, 404, '404 该路径不对外');
       return;
     }
-    await serveFile(req, res, target);
+    await serveReadableMedia(req, res, IMG_ROOT, rel, READABLE_IMAGE_EXTS);
     return;
   }
 
-  // —— 其余全部挂仓库根（酒馆脚本走这里）
-  const target = resolveSafe(WORKSPACE, pathname);
-  if (!target) {
-    sendText(res, 400, '400 非法路径');
-    return;
-  }
-  if (isDenied(target, WORKSPACE)) {
+  // —— 其余 /assets/* 一律不对外
+  if (pathname.startsWith('/assets/')) {
     sendText(res, 404, '404 该路径不对外');
     return;
   }
-  await serveFile(req, res, target);
+
+  // —— 出图（只读图片）
+  if (pathname === '/out/director' || pathname === '/out/director/') {
+    sendText(res, 404, '404 该路径不对外');
+    return;
+  }
+  if (pathname.startsWith('/out/director/tts/')) {
+    await serveReadableMedia(req, res, OUT_TTS_DIR, pathname.slice('/out/director/tts'.length), READABLE_AUDIO_EXTS);
+    return;
+  }
+  if (pathname.startsWith('/out/director/')) {
+    await serveReadableMedia(req, res, OUT_DIRECTOR_DIR, pathname.slice('/out/director'.length), READABLE_IMAGE_EXTS);
+    return;
+  }
+  if (pathname.startsWith('/out/bgm/')) {
+    await serveReadableMedia(req, res, OUT_BGM_DIR, pathname.slice('/out/bgm'.length), READABLE_AUDIO_EXTS);
+    return;
+  }
+  if (pathname === '/out' || pathname === '/out/' || pathname.startsWith('/out/')) {
+    sendText(res, 404, '404 该路径不对外');
+    return;
+  }
+
+  // —— 酒馆脚本：只发布这一个精确文件
+  let decodedPath = '';
+  try {
+    decodedPath = decodeURIComponent(pathname);
+  } catch {
+    sendText(res, 400, '400 非法路径');
+    return;
+  }
+  if (decodedPath === RELEASE_URL_PATH) {
+    await serveFile(req, res, RELEASE_JS);
+    return;
+  }
+
+  sendText(res, 404, '404 该路径不对外');
 }
 
 // ---------------------------------------------------------------------------
@@ -1975,7 +2460,7 @@ function preflight() {
 
 const server = http.createServer((req, res) => {
   handle(req, res).catch(error => {
-    console.error(`${LOG_PREFIX} 未处理的错误:`, error);
+    console.error(`${LOG_PREFIX} 未处理的错误:`, publicErrorMessage(error, '未处理的错误'));
     if (!res.headersSent) sendText(res, 500, '500 服务内部错误');
     else res.destroy(error);
   });
@@ -2010,6 +2495,22 @@ server.on('error', async error => {
   process.exit(1);
 });
 
+// ---------------------------------------------------------------------------
+// 启动：非回环监听必须有 token + 显式允许来源，否则拒绝启动
+// ---------------------------------------------------------------------------
+
+const exposureProblems = [];
+if (NON_LOOPBACK_LISTEN) {
+  if (!DIRECTOR_TOKEN) exposureProblems.push('非回环监听必须设置 DIRECTOR_TOKEN（否则局域网任意页面可驱动付费出图/语音）');
+  if (!EXTRA_ALLOWED_ORIGINS.length) exposureProblems.push('非回环监听必须用 DIRECTOR_ALLOWED_ORIGINS 显式登记酒馆来源');
+}
+if (exposureProblems.length) {
+  console.error(`${LOG_PREFIX} 拒绝启动：暴露面配置不完整（监听 ${HOST}:${PORT}）`);
+  exposureProblems.forEach(p => console.error('  - ' + p));
+  console.error(`${LOG_PREFIX} 仅本机使用时请把 HOST 保持为 127.0.0.1（默认值）。`);
+  process.exit(1);
+}
+
 const problems = preflight();
 if (problems.length) {
   console.error(`${LOG_PREFIX} 启动前检查发现问题：`);
@@ -2021,11 +2522,16 @@ server.listen(PORT, HOST, () => {
   const base = `http://localhost:${PORT}`;
   console.log('');
   console.log(`${LOG_PREFIX} 已启动，监听 ${HOST}:${PORT}`);
-  console.log(`  仓库根      ${base}/            → ${WORKSPACE}`);
-  console.log(`  素材（只读） ${base}/assets/      → ${ASSETS_ROOT}`);
   console.log(`  酒馆脚本    ${base}/dist/导演台/index.js`);
+  console.log(`  素材（只读） ${base}/assets/img/  → ${IMG_ROOT}`);
+  console.log(`  出图（只读） ${base}/out/director/`);
+  console.log(`  语音（只读） ${base}/out/director/tts/`);
+  console.log(`  配乐（只读） ${base}/out/bgm/`);
   console.log(`  衣柜目录    ${base}/assets/wardrobe.json`);
   console.log(`  角色库目录  ${base}/assets/characters.json`);
+  console.log(`  受信任来源  ${[...ALLOWED_ORIGINS].join(', ')}`);
+  console.log(`  访问令牌    ${DIRECTOR_TOKEN ? '已启用 (X-Director-Token)' : '未启用（仅回环）'}`);
+  console.log(`  远程色卡    ${PALETTE_REMOTE_ENABLED ? '已开启' : '未开启（只用本地色卡库 + 兜底）'}`);
   console.log('');
   console.log(`${LOG_PREFIX} 这个窗口要一直开着；关掉它，酒馆里就取不到脚本和素材了。按 Ctrl+C 停止。`);
   console.log('');

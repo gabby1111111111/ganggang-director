@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import net from 'node:net';
+import { pathToFileURL } from 'node:url';
 const repo = process.argv[2];
 if (!repo) throw Error('Usage: node 05-backend.mjs /path/of/pinned/repo');
 const d = await fs.mkdtemp(path.join(tmpdir(),'director05-media-'));
@@ -59,7 +60,8 @@ globalThis.fetch = async (raw,opts) => {
 `);
 const events=path.join(d,'events.txt');
 await fs.writeFile(events,'');
-const svc=spawn(process.execPath,['--import',stub,path.join(d,'工具','本地服务.mjs')],{
+// --import 只接受 file: URL: Windows 绝对盘符路径 (E:\...) 直接传会被当成裸包名而失败
+const svc=spawn(process.execPath,['--import',pathToFileURL(stub).href,path.join(d,'工具','本地服务.mjs')],{
  cwd:d,env:{PATH:process.env.PATH, HOME:d, PORT:String(port), HOST:'127.0.0.1', GABBY_ASSETS_DIR:path.join(d,'assets'), ST_VOICE_SETTINGS:path.join(d,'local-settings.json'), CHKSZ_API_KEY:'chksz_SYNTHETIC_MOCK_ONLY',DOUBAO_TTS_API_KEY:'SYNTHETIC_MOCK_ONLY', FIX_DIR:d,FIX_EVENTS:events,FIX_ORIGIN:base}
 });
 let logs='';

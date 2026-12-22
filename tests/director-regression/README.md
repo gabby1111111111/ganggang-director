@@ -27,3 +27,14 @@ Python 需安装 playwright、Pillow，命令行需有 Node、Git 和 ffmpeg。�
 不接真实 SillyTavern、DSH、视觉生成、云配音、网易云，不检查真实账号、账单、扬声器、线上部署或 Windows。17 项只验本次四类回归，不是整个平台全面验收。图库跨刷新是模拟宿主的真实浏览器刷新，不是实际酒馆存储引擎。此夹具的 TTS 服务拷入隔离临时目录，不会向被测仓库写入媒体或配置。
 
 判定红绿对照可运行 `python3 compare.py baseline/summary.json candidate/summary.json`，只在基线恰好重现全部 9 个已知故障、8 个对照一直为绿、候选 17 项全过且门禁本体完全相同时才签发 VERIFIED。
+
+## 审计补充隔离回归（Windows / 跨平台）
+
+以下用例全部运行在隔离临时目录与 `127.0.0.1` 动态端口，不读取仓库外配置，不触及真实 `5500` / `8000` / `8001` 与业务网络：
+
+- **服务端隔离回归（6 项）**：`node --test tests/director-regression/audit-server.test.mjs`
+  覆盖同秒同楼多机位不覆盖、并发色卡保存原子性、非法色码/ID 拒绝、默认远程色卡屏蔽（mood/reason/tags 不外发）、静态白名单与跨源控制、Host 头不参与地址推导，以及同秒并发 TTS 字节一致性。
+- **前端时序隔离回归（3 项）**：`node --test tests/director-regression/audit-story.test.mjs`
+  覆盖等正文/首答期间手动重审发 `-m` 请求、关闭 TTS 后旧响应不合成、A→B 切聊天后迟到出图与换装不写入 B（亦支持 `AUDIT_FORCE_SOURCE=1` 内存转译 `src/导演台/index.ts` 验证）。
+- **BGM 扩展时序回归（9 项）**：`node tests/director-regression/bgm-extra.cjs "<repo>"`（需 `NODE_PATH`、`JQUERY_FIXTURE`、`CHROMIUM_FIXTURE`）。
+- **端到端语音集成回归**：`node tests/director-regression/entry-integration.cjs "<repo>" candidate`（需 `PW_PATH`、`CHROMIUM_PATH`、`JQUERY_PATH` 及本机 `ffmpeg`；Windows 下已使用 `pathToFileURL` 加载 `--import` 桩）。
