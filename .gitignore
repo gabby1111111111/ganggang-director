@@ -11,6 +11,7 @@ pnpm-debug.log*
 
 auto-imports.d.ts
 components.d.ts
+<<<<<<< HEAD
 
 # 本机交接文档与临时参考目录, 含局域网/账号等敏感信息, 只留本地
 HANDOFF*.md
@@ -19,3 +20,5 @@ out/
 _对面源码只读/
 .env.local
 *.env.local
+=======
+>>>>>>> 92a4eeb8c92456f26ed4e78221ed528d5501dd61
