@@ -206,17 +206,38 @@ function toolEnabled(name: string): boolean {
   if (!cfg.tts_enabled && name === 'speak') return false;
   return true;
 }
+/**
+ * 开关代次: 关掉某能力就推进对应代次, 使"开关关闭前已发出"的在途出图/配乐/语音全部作废.
+ * 之后即使立刻重新打开, 旧请求也因代次不符而不再落盘/播放 (只有新发起的请求才使用新代次).
+ */
+const toolToggleGen = { image: 0, bgm: 0, tts: 0 };
+/** 语音意图令牌 (按聊天+楼层): speak 发起时生成, 关开关/重跑/切聊天即作废 (声明前移, 供 updateConfig 清理) */
+const voiceIntentTokens = new Map<string, string>();
+/** 语音意图键 (拼接 `${chatId}:${floor}`) */
+const voiceIntentKey = (chatId: string, floor: number) => `${chatId}:${floor}`;
 function updateConfig(patch: Partial<DirectorConfig>): DirectorConfig {
   const next = { ...getDirectorConfig(), ...patch };
   insertOrAssignVariables({ [DIRECTOR_CONFIG_KEY]: next }, { type: 'script', script_id: getScriptId() });
+  if (patch.image_enabled === false) {
+    toolToggleGen.image++;
+    // 取消全部在途拍摄: 迟到的机位/裁判回包都不再上屏
+    for (const job of activeShootingFloors.values()) job.cancelled = true;
+    activeShootingFloors.clear();
+  }
+  if (patch.tts_enabled === false) {
+    toolToggleGen.tts++;
+    // 作废所有楼层的语音意图令牌: 关闭前已发出的合成回包不再写盘/显示/自动播放
+    voiceIntentTokens.clear();
+  }
   if (patch.bgm_enabled === false) {
     // 关开关: 撤销在途搜曲 (令牌作废, 回包不再落盘/播放), 但保留当前在播曲目状态, 重新开启后可继续显示
+    toolToggleGen.bgm++;
     if (pendingBgm) {
       pendingBgm = null;
       notifyWorkbench();
     }
   }
-  console.info(`${TAG}配置已更新:`, next);
+  console.info(`${TAG}配置已更新`);
   notifyWorkbench();
   return next;
 }
@@ -802,21 +823,22 @@ async function runDirectorRound(
             });
           }
           // 先真实执行 (查询类 await 取资料 / show_image 异步提交后台出图并立即回填)
-          const content = await executeToolCall(call, base_request_id, boundChatId, actionKey, duplicatedPerformance);
+          const content = await executeToolCall(call, base_request_id, boundChatId, actionKey, duplicatedPerformance, epochToken);
           if (!sourceIsCurrent() || !chatEpochOk(epochToken)) return false;
           messages.push({ role: 'tool', tool_call_id: call.id, content });
         }
         continue;
       }
 
-      console.info(`${TAG}导演: ${choice.content ?? '(空回复)'}`);
+      // 不打印导演正文 (可能复述剧情), 只留回合完成标记
+      console.info(`${TAG}导演回合完成 (${base_request_id})`);
       beacon(`done ${base_request_id}`);
       return true;
     }
     // 正常情况下最后一轮不给工具, 不会走到这里; 兜底提示
     recordDebugFailure({ code: 'max_rounds', message: `导演回合超过 ${MAX_ROUNDS} 轮` });
     console.warn(`${TAG}导演回合超过 ${MAX_ROUNDS} 轮, 放弃等待`);
-    toastr.warning(`导演回合超过 ${MAX_ROUNDS} 轮, 放弃等待`, TAG);
+    toastr.warning(toastText(`导演回合超过 ${MAX_ROUNDS} 轮, 放弃等待`), TAG);
     return true;
   } catch (error) {
     recordDebugFailure(error);
@@ -1072,6 +1094,7 @@ function upsertDirectorImageCard(floor: number, html: string, actionKey?: string
       mesText.appendChild(card);
     }
     if (actionKey) card.dataset.actionKey = actionKey;
+    card.dataset.dytInstance = INSTANCE_ID;
     // 撤图/作废/停播时即使卡片 DOM 已被移除也能命中: 记住每张卡片上的语音地址
     card
       .querySelectorAll<HTMLElement>('.dyt-voice-overlay[data-voice-url], .dyt-voice-pill[data-voice-url]')
@@ -1150,6 +1173,11 @@ function escapeHtml(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
+/** 弹窗文案统一转义 + 截断: 动态错误信息里的 HTML 片段不会被当成标签渲染 */
+function toastText(s: unknown, max = 200): string {
+  return escapeHtml(String(s ?? '').slice(0, max));
+}
+
 function isActionStillValid(actionKey: string, boundChatId: string): boolean {
   if (!chatBoundOk(boundChatId)) return false;
   const entry = actionLog.actions.find(a => a.key === actionKey);
@@ -1157,28 +1185,52 @@ function isActionStillValid(actionKey: string, boundChatId: string): boolean {
 }
 
 /**
- * 在途媒体的独立有效性跟踪 (不依赖 actionLog 的 100 条裁剪窗口):
- * voidActionsFor / 删楼 / 切聊天 / pagehide 时无条件作废; 已被裁掉的旧动作其回包也不得复活媒体.
+ * 楼层媒体代次 (单调递增): swipe/编辑/删楼/撤图时 bump, 使"作废前已发出"的在途出图/配音/配乐回包全部作废;
+ * 之后同一楼新产生的合法演出用新代次正常执行与落盘 (不会像永久拉黑那样把该楼永久废掉).
+ * 已从 actionLog 100 条窗口里被裁掉的旧动作, 其回包也因代次不符而无法复活媒体.
  */
-const voidedMediaKeys = new Set<string>();
-const mediaKeyPrefix = (chatId: string, floor: number) => `void:${chatId}:${floor}`;
-function voidMediaFor(chatId: string, floor: number) {
-  voidedMediaKeys.add(mediaKeyPrefix(chatId, floor));
-  if (voidedMediaKeys.size > 400) {
-    const oldest = voidedMediaKeys.values().next().value;
-    if (typeof oldest === 'string') voidedMediaKeys.delete(oldest);
+let nextMediaGenSeq = 1;
+const floorMediaGen = new Map<string, number>();
+const actionMediaGen = new Map<string, number>();
+const floorMediaKey = (chatId: string, floor: number) => `${chatId}:${floor}`;
+function getFloorMediaGen(chatId: string, floor: number): number {
+  return floorMediaGen.get(floorMediaKey(chatId, floor)) ?? 0;
+}
+function bumpFloorMediaGen(chatId: string, floor: number): number {
+  const gen = nextMediaGenSeq++;
+  floorMediaGen.set(floorMediaKey(chatId, floor), gen);
+  if (floorMediaGen.size > 400) {
+    const oldest = floorMediaGen.keys().next().value;
+    if (typeof oldest === 'string') floorMediaGen.delete(oldest);
   }
+  return gen;
+}
+/** 任务起跑时登记 actionKey 对应的楼层代次 (同一 actionKey 重跑时以最新一次为准) */
+function bindActionMediaGen(actionKey: string, chatId: string, floor: number, mediaGen?: number): number {
+  const gen = typeof mediaGen === 'number' ? mediaGen : getFloorMediaGen(chatId, floor);
+  actionMediaGen.set(actionKey, gen);
+  if (actionMediaGen.size > 400) {
+    const oldest = actionMediaGen.keys().next().value;
+    if (typeof oldest === 'string' && oldest !== actionKey) actionMediaGen.delete(oldest);
+  }
+  return gen;
+}
+/** 从 actionKey (`<聊天>:<楼层>-<swipe>[-m时间戳]:<工具>`) 取楼层 */
+function floorFromActionKey(actionKey: string): number {
+  return Number(actionKey.slice(actionKey.indexOf(':') + 1).split('-')[0]);
 }
 /** 当前聊天绑定的 epoch 副本; 任务各自持有入队时的 lease, 这里只给恢复/工作台这类非任务路径校验 */
 function activeEpochFor(chatId: string): { chatId: string; epoch: number } {
   return { chatId, epoch: chatEpochState.chatId === chatId ? chatEpochState.epoch : -1 };
 }
-/** 在途媒体是否仍有效: 独立作废表 (不受 actionLog 100 条裁剪影响) + 仍登记为 submitted 的动作 */
-function mediaStillValid(actionKey: string, boundChatId: string): boolean {
+/**
+ * 在途媒体是否仍有效: 聊天未切 + 动作仍 submitted + 楼层代次仍是起跑时那个.
+ * expectedGen 省略时取 actionKey 登记过的代次, 没登记过 (旧路径) 按 0 兼容.
+ */
+function mediaStillValid(actionKey: string, boundChatId: string, expectedGen?: number): boolean {
   if (!chatBoundOk(boundChatId) || !isActionStillValid(actionKey, boundChatId)) return false;
-  // actionKey = `<聊天>:<楼层>-<swipe>[-m时间戳]:<工具>`
-  const floor = Number(actionKey.slice(actionKey.indexOf(':') + 1).split('-')[0]);
-  return !voidedMediaKeys.has(mediaKeyPrefix(boundChatId, floor));
+  const gen = typeof expectedGen === 'number' ? expectedGen : (actionMediaGen.get(actionKey) ?? 0);
+  return getFloorMediaGen(boundChatId, floorFromActionKey(actionKey)) === gen;
 }
 
 /** 阶段 2 真出图: 多机位并发提交给 5500 本地代理 (默认 3 机位), 先出先看 + 自动视觉裁判定稿 + 存酒馆图库 + 刷新恢复 */
@@ -1358,10 +1410,29 @@ function sameGalleryShot(a: MultiCameraShot, b: MultiCameraShot) {
 }
 
 // 上传回包只能补同一代同一张图的 URL，不能重新创建记录、改变选择或重画卡片。
-async function archiveFloorShot(chatId: string, floor: number, swipe: number, generationId: string, idx: number, shot: MultiCameraShot) {
+async function archiveFloorShot(
+  chatId: string,
+  floor: number,
+  swipe: number,
+  generationId: string,
+  idx: number,
+  shot: MultiCameraShot,
+  opts?: { epochLease?: { chatId: string; epoch: number }; mediaGen?: number },
+) {
+  // 入口同步捕获 epoch 与楼层代次快照: 上传期间切聊天/作废, 回包一律丢弃 (绝不在 await 后重读新代次)
+  const epochLease = opts?.epochLease ?? activeEpochFor(chatId);
+  const mediaGen = typeof opts?.mediaGen === 'number' ? opts.mediaGen : getFloorMediaGen(chatId, floor);
   const galleryUrl = await uploadShotToTavernGallery(shot);
-  // 回包落地前二次校验: 聊天/epoch/楼/swipe/同代/未撤图, 任何一项过期都不写盘不换图
-  if (!galleryUrl || !chatEpochOk(activeEpochFor(chatId)) || !chatBoundOk(chatId) || getLiveFloorSwipe(floor) !== swipe) return;
+  // 回包落地前二次校验: 聊天/epoch/楼/swipe/同代/未作废, 任何一项过期都不写盘不换图
+  if (
+    !galleryUrl ||
+    !chatEpochOk(epochLease) ||
+    !chatBoundOk(chatId) ||
+    getLiveFloorSwipe(floor) !== swipe ||
+    getFloorMediaGen(chatId, floor) !== mediaGen
+  ) {
+    return;
+  }
   const job = activeShootingFloors.get(shotFloorKey(chatId, floor));
   if (job && (job.cancelled || job.id !== generationId)) return;
   const entry = readChatScopedVar<Record<string, PersistedFloorShot>>(CHAT_SHOTS_INDEX_KEY, chatId)?.[`${floor}:${swipe}`];
@@ -1387,7 +1458,7 @@ async function archiveFloorShot(chatId: string, floor: number, swipe: number, ge
 
 function deletePersistedFloorShot(chatId: string, floor: number) {
   try {
-    voidMediaFor(chatId, floor);
+    bumpFloorMediaGen(chatId, floor);
     const job = activeShootingFloors.get(shotFloorKey(chatId, floor));
     if (job) job.cancelled = true;
     const cur = readChatScopedVar<Record<string, PersistedFloorShot>>(CHAT_SHOTS_INDEX_KEY, chatId);
@@ -1623,6 +1694,7 @@ function mountVoiceOverlayIntoCard(card: HTMLElement, floor: number) {
     btn.setAttribute('type', 'button');
     btn.className = 'dyt-voice-overlay';
     btn.dataset.actionKey = v.actionKey;
+    btn.dataset.dytInstance = INSTANCE_ID;
     btn.dataset.voiceUrl = playUrl;
     btn.dataset.voiceFloor = String(floor);
     btn.title = `点击播放/暂停：${v.character}「${v.line}」`;
@@ -1908,10 +1980,25 @@ function triggerRealImageGeneration(
   base_request_id: string,
   boundChatId: string,
   actionKey: string,
+  opts?: { epochLease?: { chatId: string; epoch: number }; mediaGen?: number },
 ) {
   const [floorStr, swipeStr] = base_request_id.split('-');
   const floor = Number(floorStr) || 0;
   const swipe = Number(swipeStr) || 0;
+  // 起跑快照: epoch 与开关代次只在入口捕获一次, 之后任何 await 回来都按这一份判存活
+  const epochLease = opts?.epochLease ?? bindChatEpoch();
+  const imageToggleGen = toolToggleGen.image;
+  const mediaGen = bindActionMediaGen(actionKey, boundChatId, floor, opts?.mediaGen);
+  const stillOwned = () =>
+    !disposed &&
+    chatEpochOk(epochLease) &&
+    toolEnabled('show_image') &&
+    toolToggleGen.image === imageToggleGen &&
+    mediaStillValid(actionKey, boundChatId, mediaGen);
+  if (!stillOwned()) {
+    removeDirectorImageCard(floor, actionKey);
+    return;
+  }
   const subject = String(args.subject ?? '').trim();
   const cfg = getDirectorConfig();
   const camCount = cfg.camera_count || 3;
@@ -1935,9 +2022,7 @@ function triggerRealImageGeneration(
   const activeIdxRef: ShotSelection = { idx: 0 };
   const job = { id: newShotGeneration(), cancelled: false, selection: activeIdxRef };
   activeShootingFloors.set(key, job);
-  // 绑定入队时的聊天 epoch: 切走聊天/卸载后本代任务全部作废 (回到原聊天也不复活)
-  const lease = bindChatEpoch();
-  const ownsFloor = () => !disposed && chatEpochOk(lease) && activeShootingFloors.get(key) === job && !job.cancelled;
+  const ownsFloor = () => stillOwned() && activeShootingFloors.get(key) === job && !job.cancelled;
   notifyWorkbench();
 
   upsertDirectorImageCard(
@@ -1946,7 +2031,7 @@ function triggerRealImageGeneration(
     actionKey,
   );
   if (cfg.debug_toast) {
-    toastr.info(`正在拍摄 (${cameras.length} 机位): ${subject || prompt.slice(0, 30)}`, `${TAG}第 ${floor} 楼`, { timeOut: 8000 });
+    toastr.info(toastText(`正在拍摄 (${cameras.length} 机位): ${subject || prompt.slice(0, 30)}`), `${TAG}第 ${floor} 楼`, { timeOut: 8000 });
   }
 
   void (async () => {
@@ -1955,11 +2040,11 @@ function triggerRealImageGeneration(
       let palette = readChatScopedVar<any>(CHAT_PALETTE_KEY, boundChatId);
       if (!palette?.custom_style) {
         // 首次自动色卡只传氛围标签, 绝不把 subject/prompt 原文送出色卡接口
-        const picked = await pickPalette({ reason: '首次出图自动定下首套色卡' }, boundChatId, lease);
+        const picked = await pickPalette({ reason: '首次出图自动定下首套色卡' }, boundChatId, { epochLease, actionKey, floor, mediaGen });
         if (!ownsFloor()) return;
         if ('custom_style' in picked && picked.ok && picked.custom_style) palette = picked;
       }
-      if (!ownsFloor() || !mediaStillValid(actionKey, boundChatId)) return;
+      if (!ownsFloor() || !mediaStillValid(actionKey, boundChatId, mediaGen)) return;
       const customStyle = String(palette?.custom_style ?? '').trim();
 
       // 上一幕参考图: 仅 use_prev_image === true 时读取本聊天最近一张有效成图
@@ -2040,7 +2125,7 @@ function triggerRealImageGeneration(
       }
 
       if (!ownsFloor()) return;
-      if (!mediaStillValid(actionKey, boundChatId)) {
+      if (!mediaStillValid(actionKey, boundChatId, mediaGen)) {
         removeDirectorImageCard(floor, actionKey);
         return;
       }
@@ -2075,7 +2160,7 @@ function triggerRealImageGeneration(
             doneCount++;
 
             if (!ownsFloor()) return;
-            if (!mediaStillValid(actionKey, boundChatId)) {
+            if (!mediaStillValid(actionKey, boundChatId, mediaGen)) {
               removeDirectorImageCard(floor, actionKey);
               return;
             }
@@ -2110,7 +2195,7 @@ function triggerRealImageGeneration(
             doneCount++;
             lastErrorMsg = String((error as Error)?.message ?? error).slice(0, 200);
             console.warn(`${TAG}第 ${floor} 楼机位 ${cam.name} 异常:`, error);
-            if (ownsFloor() && shots.length && mediaStillValid(actionKey, boundChatId)) {
+            if (ownsFloor() && shots.length && mediaStillValid(actionKey, boundChatId, mediaGen)) {
               renderMultiShotCard(floor, actionKey, subject, shots, cameras.length, doneCount, activeIdxRef, persistCtx);
             }
           }
@@ -2118,14 +2203,14 @@ function triggerRealImageGeneration(
       );
 
       if (!ownsFloor()) return;
-      if (!mediaStillValid(actionKey, boundChatId)) {
+      if (!mediaStillValid(actionKey, boundChatId, mediaGen)) {
         removeDirectorImageCard(floor, actionKey);
         return;
       }
       if (!shots.length) {
         const msg = lastErrorMsg || '3 台机位均出图失败';
         upsertDirectorImageCard(floor, `<div class="dyt-failed-row">画面绘制失败：${escapeHtml(msg)}</div>`, actionKey);
-        toastr.error(msg, `${TAG}第 ${floor} 楼`);
+        toastr.error(toastText(msg, 300), `${TAG}第 ${floor} 楼`);
       } else {
         // 3 机位全部出完后: 若用户未手动切过片且 >=2 张, 自动调视觉裁判淘汰手崩/穿帮选出冠军
         if (shots.length >= 2 && !activeIdxRef.userPicked) {
@@ -2146,7 +2231,7 @@ function triggerRealImageGeneration(
               typeof jData.winner === 'number' &&
               !activeIdxRef.userPicked &&
               ownsFloor() &&
-              mediaStillValid(actionKey, boundChatId)
+              mediaStillValid(actionKey, boundChatId, mediaGen)
             ) {
               activeIdxRef.idx = Math.max(0, Math.min(jData.winner, shots.length - 1));
               activeIdxRef.judgeReason = String(jData.reason || '综合画质最佳');
@@ -2158,7 +2243,7 @@ function triggerRealImageGeneration(
         }
         // 自动将冠军机位上传酒馆图库并写入持久化索引 (刷新/重进自动恢复)
         const champion = shots[activeIdxRef.idx] ?? shots[0];
-        if (ownsFloor() && mediaStillValid(actionKey, boundChatId)) {
+        if (ownsFloor() && mediaStillValid(actionKey, boundChatId, mediaGen)) {
           renderMultiShotCard(floor, actionKey, subject, shots, cameras.length, doneCount, activeIdxRef, persistCtx);
           savePersistedFloorShot(boundChatId, {
             generationId: job.id,
@@ -2173,7 +2258,7 @@ function triggerRealImageGeneration(
           if (champion) void archiveFloorShot(boundChatId, floor, swipe, job.id, activeIdxRef.idx, champion);
           if (cfg.debug_toast) {
             toastr.success(
-              `拍摄定稿 (${shots.length} 机位，已自动精选 #${activeIdxRef.idx + 1})`,
+              toastText(`拍摄定稿 (${shots.length} 机位，已自动精选 #${activeIdxRef.idx + 1})`),
               `${TAG}第 ${floor} 楼`,
               { timeOut: 8000 },
             );
@@ -2182,14 +2267,14 @@ function triggerRealImageGeneration(
       }
     } catch (error) {
       if (!ownsFloor()) return;
-      if (!mediaStillValid(actionKey, boundChatId)) {
+      if (!mediaStillValid(actionKey, boundChatId, mediaGen)) {
         removeDirectorImageCard(floor, actionKey);
         return;
       }
       const msg = String((error as Error)?.message ?? error).slice(0, 200);
       console.error(`${TAG}第 ${floor} 楼出图请求异常:`, error);
       upsertDirectorImageCard(floor, `<div class="dyt-failed-row">画面绘制异常：${escapeHtml(msg)}</div>`, actionKey);
-      toastr.error(msg, `${TAG}第 ${floor} 楼`);
+      toastr.error(toastText(msg, 300), `${TAG}第 ${floor} 楼`);
     } finally {
       if (activeShootingFloors.get(key) === job) activeShootingFloors.delete(key);
       notifyWorkbench();
@@ -2291,8 +2376,14 @@ function triggerRealBgm(
   base_request_id: string,
   boundChatId: string,
   actionKey: string,
+  opts?: { epochLease?: { chatId: string; epoch: number }; mediaGen?: number },
 ) {
   const floor = base_request_id.split('-', 1)[0];
+  const floorNo = Number(floor) || 0;
+  // 起跑快照: epoch / 开关代次 / 楼层媒体代次只在入口捕获一次
+  const epochLease = opts?.epochLease ?? bindChatEpoch();
+  const bgmToggleGen = toolToggleGen.bgm;
+  const mediaGen = bindActionMediaGen(actionKey, boundChatId, floorNo, opts?.mediaGen);
   if (args.action === 'stop') {
     pendingBgm = null;
     try {
@@ -2332,16 +2423,23 @@ function triggerRealBgm(
   void (async () => {
     try {
       const track = await resolveBgmTrack(query, title, artist, songId);
-      // 只有最新意图、同聊天同 epoch、且开关仍开着才允许落盘播放
-      if (pendingBgm !== intent || !chatEpochOk(activeEpochFor(boundChatId)) || !toolEnabled('play_music')) return;
-      if (!mediaStillValid(actionKey, boundChatId)) {
+      // 只有最新意图、同聊天同 epoch、开关仍开着 (且没用"关闭再开启"绕过) 才允许落盘播放
+      if (
+        pendingBgm !== intent ||
+        !chatEpochOk(epochLease) ||
+        !toolEnabled('play_music') ||
+        toolToggleGen.bgm !== bgmToggleGen
+      ) {
+        return;
+      }
+      if (!mediaStillValid(actionKey, boundChatId, mediaGen)) {
         console.info(`${TAG}第 ${floor} 楼 BGM 返回时已重 roll/切换聊天, 静默丢弃`);
         return;
       }
       if (!track?.url) {
-        console.warn(`${TAG}第 ${floor} 楼搜歌未命中: ${query}`);
+        // 不打印检索词原文 (可能含剧情关键词)
         if (getDirectorConfig().debug_toast) {
-          toastr.warning(`未找到合适曲目: ${title || mood}`, `${TAG}第 ${floor} 楼`, { timeOut: 5000 });
+          toastr.warning(toastText(`未找到合适曲目: ${title || mood}`), `${TAG}第 ${floor} 楼`, { timeOut: 5000 });
         }
         return;
       }
@@ -2350,7 +2448,7 @@ function triggerRealBgm(
       currentBgmState = { chatId: boundChatId, key: dedupeKey, title: track.title, artist: track.artist };
       beacon(`bgm_ok ${base_request_id}`);
       if (getDirectorConfig().debug_toast) {
-        toastr.success(`🎵 《${displayTitle}》`, `${TAG}第 ${floor} 楼配乐`, { timeOut: 8000 });
+        toastr.success(toastText(`🎵 《${displayTitle}》`), `${TAG}第 ${floor} 楼配乐`, { timeOut: 8000 });
       }
     } catch (error) {
       if (pendingBgm === intent) console.warn(`${TAG}第 ${floor} 楼 BGM 播放异常:`, error);
@@ -2393,6 +2491,7 @@ function upsertDirectorVoicePill(floor: number, actionKey: string, character: st
       mesText.appendChild(pill);
     }
     pill.dataset.actionKey = actionKey;
+    pill.dataset.dytInstance = INSTANCE_ID;
     pill.dataset.voiceUrl = playUrl;
     pill.dataset.voiceFloor = String(floor);
     pill.title = `点击播放/暂停：${character}「${line}」`;
@@ -2448,10 +2547,8 @@ function removeDirectorVoicePill(floor: number, expectedKey?: string) {
 
 /**
  * 语音意图令牌 (按聊天+楼层): 同一楼每次 speak (含同 swipe 重跑) 生成新令牌, 旧结果一律不写盘/不显示/不自动播放.
- * swipe 也随令牌校验: 合成期间用户切了 swipe, 旧台词不能贴到新分片上.
+ * swipe 也随令牌校验: 合成期间用户切了 swipe, 旧台词不能贴到新分片上. (令牌表声明在 updateConfig 前)
  */
-const voiceIntentTokens = new Map<string, string>();
-const voiceIntentKey = (chatId: string, floor: number) => `${chatId}:${floor}`;
 function newVoiceIntent(chatId: string, floor: number): string {
   const token = newShotGeneration();
   voiceIntentTokens.set(voiceIntentKey(chatId, floor), token);
@@ -2467,6 +2564,7 @@ function triggerRealTts(
   base_request_id: string,
   boundChatId: string,
   actionKey: string,
+  opts?: { epochLease?: { chatId: string; epoch: number }; mediaGen?: number },
 ) {
   const [floorStr, swipeStr] = base_request_id.split('-');
   const floor = Number(floorStr) || 0;
@@ -2474,8 +2572,16 @@ function triggerRealTts(
   const character = String(args.character ?? '').trim() || '角色';
   const line = String(args.line ?? '').trim().slice(0, 30);
   if (!line) return;
+  // 起跑快照: epoch / 开关代次 / 楼层媒体代次; 关掉再立刻重开也不能复活这条旧请求
+  const epochLease = opts?.epochLease ?? bindChatEpoch();
+  const ttsGen = toolToggleGen.tts;
+  const mediaGen = bindActionMediaGen(actionKey, boundChatId, floor, opts?.mediaGen);
   const intentToken = newVoiceIntent(boundChatId, floor);
-  const stale = () => !voiceIntentIsLatest(boundChatId, floor, intentToken) || !chatEpochOk(activeEpochFor(boundChatId));
+  const stale = () =>
+    !voiceIntentIsLatest(boundChatId, floor, intentToken) ||
+    !chatEpochOk(epochLease) ||
+    !toolEnabled('speak') ||
+    toolToggleGen.tts !== ttsGen;
 
   void (async () => {
     try {
@@ -2485,7 +2591,7 @@ function triggerRealTts(
         body: JSON.stringify({ character, line, floor, swipe }),
       });
       const data = (await resp.json().catch(() => ({}))) as any;
-      if (stale() || !mediaStillValid(actionKey, boundChatId) || getLiveFloorSwipe(floor) !== swipe) {
+      if (stale() || !mediaStillValid(actionKey, boundChatId, mediaGen) || getLiveFloorSwipe(floor) !== swipe) {
         // 旧结果: 不写盘、不显示、不播放; 只撤掉自己那一条旧胶囊
         removeDirectorVoicePill(floor, actionKey);
         return;
@@ -2498,7 +2604,7 @@ function triggerRealTts(
       const audioPath = toRelativeVoicePath(rawAudioUrl);
       if (!audioPath) return;
       // 提交前再校验一次 (合成成功到写盘之间可能已切聊天/切 swipe)
-      if (stale() || !mediaStillValid(actionKey, boundChatId) || getLiveFloorSwipe(floor) !== swipe) return;
+      if (stale() || !mediaStillValid(actionKey, boundChatId, mediaGen) || getLiveFloorSwipe(floor) !== swipe) return;
       // 合成成功立即持久化 (跨刷新/切聊天/手机端恢复)
       savePersistedFloorVoice(boundChatId, {
         floor,
@@ -2533,7 +2639,13 @@ function triggerRealTts(
 }
 
 /** 演出类工具执行: show_image 走阶段 2 真出图; play_music 走阶段 4 真配乐; speak 走角色语音提示音 (均非阻塞) */
-function executeTool(call: ToolCall, base_request_id: string, boundChatId: string, actionKey: string) {
+function executeTool(
+  call: ToolCall,
+  base_request_id: string,
+  boundChatId: string,
+  actionKey: string,
+  opts?: { epochLease?: { chatId: string; epoch: number }; mediaGen?: number },
+) {
   // 原始参数只留在内存日志里, 绝不写进持久化登记表 (actionLog 只记 key/楼/swipe/工具)
   const argSize = String(call.function.arguments ?? '').length;
   console.info(`${TAG}导演调用 ${call.function.name} (参数 ${argSize} 字符)`);
@@ -2549,13 +2661,13 @@ function executeTool(call: ToolCall, base_request_id: string, boundChatId: strin
       style?: string;
       use_prev_image?: boolean;
     };
-    triggerRealImageGeneration(args, base_request_id, boundChatId, actionKey);
+    triggerRealImageGeneration(args, base_request_id, boundChatId, actionKey, opts);
   } else if (call.function.name === 'play_music') {
     const args = parseToolArgs(call.function.arguments) as { mood?: string; song_id?: string; title?: string; artist?: string; action?: string };
-    triggerRealBgm(args, base_request_id, boundChatId, actionKey);
+    triggerRealBgm(args, base_request_id, boundChatId, actionKey, opts);
   } else if (call.function.name === 'speak') {
     const args = parseToolArgs(call.function.arguments) as { character?: string; line?: string };
-    triggerRealTts(args, base_request_id, boundChatId, actionKey);
+    triggerRealTts(args, base_request_id, boundChatId, actionKey, opts);
   }
 }
 
@@ -2588,8 +2700,12 @@ async function executeToolCall(
   boundChatId: string,
   actionKey: string,
   duplicated = false,
+  epochLease?: { chatId: string; epoch: number },
 ): Promise<string> {
   const name = call.function.name;
+  // 任务起跑时捕获楼层媒体代次并登记到 actionKey: 之后作废旧代次, 本任务的回包才失效
+  const floorNo = Number(base_request_id.split('-', 1)[0]);
+  const mediaGen = bindActionMediaGen(actionKey, boundChatId, floorNo);
   try {
     if (!toolEnabled(name)) {
       recordDebugDecision(`${name}(已关闭)`);
@@ -2618,12 +2734,12 @@ async function executeToolCall(
     if (name === 'set_outfit') {
       const floor = Number(base_request_id.split('-', 1)[0]);
       const args = parseToolArgs(call.function.arguments) as { character: string; outfit_id?: string; custom_outfit?: string; reason?: string };
-      const result = await setOutfit(args, boundChatId, floor, actionKey);
+      const result = await setOutfit(args, boundChatId, floor, { actionKey, epochLease, mediaGen });
       recordDebugQuery(summarizeQuery(name, result));
       return JSON.stringify(result);
     }
     if (name === 'pick_palette') {
-      const result = await pickPalette(parseToolArgs(call.function.arguments), boundChatId, actionKey);
+      const result = await pickPalette(parseToolArgs(call.function.arguments), boundChatId, { epochLease, actionKey, floor: floorNo, mediaGen });
       recordDebugQuery(summarizeQuery(name, result));
       return JSON.stringify(result);
     }
@@ -2650,7 +2766,7 @@ async function executeToolCall(
       return JSON.stringify({ ok: true, action: name, duplicate: true, message: '本回合已执行过该工具, 未重复执行' });
     }
     if (name === 'nothing' || PERFORMANCE_TOOLS.has(name)) {
-      executeTool(call, base_request_id, boundChatId, actionKey);
+      executeTool(call, base_request_id, boundChatId, actionKey, { epochLease, mediaGen });
       recordDebugDecision(name);
       return JSON.stringify(
         name === 'show_image'
@@ -2709,16 +2825,32 @@ function imageUrl(imageBase: string, image: string): string {
   return `${base}${encodeURI(String(image).replace(/^\//, ''))}`;
 }
 
-/** 取父窗口的柏宝书接口; 未就绪时等 st-baibai-book:ready, 超时返回 null */
+/** 取父窗口的柏宝书接口; 未就绪时等 st-baibai-book:ready, 超时返回 null (返回前必清监听, 不泄漏) */
 async function getBaiBaiBook(timeoutMs = 2500): Promise<any | null> {
   const parent = window.parent as any;
   if (parent?.STBaiBaiBook) return parent.STBaiBaiBook;
-  await Promise.race([
-    new Promise<void>(resolve => {
-      parent?.addEventListener?.('st-baibai-book:ready', () => resolve(), { once: true });
-    }),
-    new Promise<void>(resolve => setTimeout(resolve, timeoutMs)),
-  ]);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  // 记录已 resolve, 防止事件与超时双触发
+  let settled = false;
+  const onReady = () => resolveOnce();
+  let resolveRace: () => void = () => undefined;
+  function resolveOnce() {
+    if (settled) return;
+    settled = true;
+    resolveRace();
+  }
+  try {
+    const gate = new Promise<void>(resolve => {
+      resolveRace = resolve;
+    });
+    timer = setTimeout(resolveOnce, timeoutMs);
+    parent?.addEventListener?.('st-baibai-book:ready', onReady, { once: true });
+    await gate;
+  } finally {
+    // 无论事件到达还是超时, 都撤掉监听与计时器 (热重载反复挂载也不堆积监听)
+    if (timer !== null) clearTimeout(timer);
+    parent?.removeEventListener?.('st-baibai-book:ready', onReady);
+  }
   return parent?.STBaiBaiBook ?? null;
 }
 
@@ -3118,13 +3250,16 @@ async function setOutfit(
   args: { character: string; outfit_id?: string; custom_outfit?: string; reason?: string },
   boundChatId: string,
   floor: number,
-  actionKey?: string,
+  opts?: { actionKey?: string; epochLease?: { chatId: string; epoch: number }; mediaGen?: number },
 ) {
   if (!chatBoundOk(boundChatId)) {
     return { ok: false, error: { code: 'chat_mismatch', message: `当前聊天已切换 (绑定 ${boundChatId.slice(0, 10)}), 拒绝写入新聊天` } };
   }
-  const epochLease = activeEpochFor(boundChatId);
-  const stillCurrent = () => chatBoundOk(boundChatId) && chatEpochOk(epochLease) && (!actionKey || mediaStillValid(actionKey, boundChatId));
+  // 入口同步捕获快照: 后续 await 回来一律按这份 epoch/代次判断, 不在异步里重读新代次
+  const epochLease = opts?.epochLease ?? bindChatEpoch();
+  const actionKey = opts?.actionKey;
+  const mediaGen = bindActionMediaGen(actionKey ?? `${boundChatId}:${floor}:set_outfit`, boundChatId, floor, opts?.mediaGen);
+  const stillCurrent = () => chatBoundOk(boundChatId) && chatEpochOk(epochLease) && (!actionKey || mediaStillValid(actionKey, boundChatId, mediaGen));
   const outfitId = String(args.outfit_id ?? '').trim();
   const customOutfit = String(args.custom_outfit ?? '').trim();
   if (!args.character || (!outfitId && !customOutfit)) {
@@ -3257,14 +3392,25 @@ async function postJson<T>(url: string, body: any, timeoutMs: number): Promise<T
 }
 
 /** pick_palette: 调 5500 从 Sakugabooru 实抽 7 色色卡, 按 boundChatId 存入聊天变量并返回给导演 */
-async function pickPalette(args: { reason?: string; tags?: string; mood?: string }, boundChatId: string, epochLease?: { chatId: string; epoch: number } | string) {
+async function pickPalette(
+  args: { reason?: string; tags?: string; mood?: string },
+  boundChatId: string,
+  opts?: { epochLease?: { chatId: string; epoch: number }; actionKey?: string; floor?: number; mediaGen?: number },
+) {
   if (!chatBoundOk(boundChatId)) {
     return { ok: false, error: { code: 'chat_mismatch', message: `当前聊天已切换 (绑定 ${boundChatId.slice(0, 10)}), 拒绝切换色卡` } };
   }
-  const lease = typeof epochLease === 'string' ? undefined : (epochLease ?? activeEpochFor(boundChatId));
-  const actionKey = typeof epochLease === 'string' ? epochLease : undefined;
+  // 入口同步捕获 epoch 与楼层代次快照 (缺省按当前聊天绑定), 之后所有校验都用这份快照
+  const epochLease = opts?.epochLease ?? bindChatEpoch();
+  const actionKey = opts?.actionKey;
+  const floorNo = typeof opts?.floor === 'number' ? opts.floor : Number.NaN;
+  const mediaGen = Number.isFinite(floorNo)
+    ? bindActionMediaGen(actionKey ?? `${boundChatId}:${floorNo}:pick_palette`, boundChatId, floorNo, opts?.mediaGen)
+    : undefined;
   const stillCurrent = () =>
-    chatBoundOk(boundChatId) && chatEpochOk(lease) && (!actionKey || mediaStillValid(actionKey, boundChatId));
+    chatBoundOk(boundChatId) &&
+    chatEpochOk(epochLease) &&
+    (!actionKey || mediaStillValid(actionKey, boundChatId, mediaGen));
   let data: any;
   try {
     data = await postJson<any>(
@@ -3321,25 +3467,38 @@ declare global {
   }
 }
 
+/**
+ * 调试信标: 只有调试态或测试沙箱 (Playwright webdriver / 已存在的 __daoyantai) 才写入.
+ * 生产纯玩浏览器不再创建 window.top.__daoyantai; 非调试态只写简短状态标签, 绝不带正文/台词/角色原名.
+ */
 function beacon(event: string) {
   try {
     const topWin = (window as Window & { top?: Window }).top;
     if (!topWin) return;
+    const sandbox = !!navigator?.webdriver || !!topWin.__daoyantai;
+    // 生产纯玩: 既非调试态、也不是测试沙箱 → 绝不创建 window.top.__daoyantai
+    if (!DEBUG_BEACON && !sandbox) return;
     const b = (topWin.__daoyantai ??= { loadedAt: Date.now(), events: [] });
-    b.events.push(`${new Date().toISOString().slice(11, 19)} ${event}`);
+    b.events.push(`${new Date().toISOString().slice(11, 19)} ${DEBUG_BEACON ? event : event.slice(0, 80)}`);
     if (b.events.length > 50) b.events.shift();
   } catch {
     /* 跨源不可达时静默 */
   }
 }
 
-/** 卸载时只清本实例挂在楼层里的导演 UI (图片卡/语音胶囊), 不碰重挂实例重建的节点 */
+/** 本实例唯一标识: 楼层 UI 节点都打上它, 卸载/热重载时只清自己的, 绝不误删新实例的 UI */
+const INSTANCE_ID = newShotGeneration();
+
+/** 卸载/重建时只清本实例挂在楼层里的导演 UI (图片卡/语音胶囊), 不碰重挂实例重建的节点 */
 function cleanupOwnFloorUi() {
   try {
     const doc = window.parent?.document;
     if (!doc) return;
-    doc.querySelectorAll('#chat .mes_text .dyt-image-card').forEach(el => el.remove());
-    doc.querySelectorAll('#chat .mes_text .dyt-voice-pill, #chat .mes_text .dyt-voice-overlay').forEach(el => el.remove());
+    doc
+      .querySelectorAll('#chat .mes_text .dyt-image-card, #chat .mes_text .dyt-voice-pill, #chat .mes_text .dyt-voice-overlay')
+      .forEach(el => {
+        if ((el as HTMLElement).dataset.dytInstance === INSTANCE_ID) el.remove();
+      });
   } catch {
     /* ignore */
   }
@@ -3427,7 +3586,7 @@ function emitDebugTrace(base_request_id: string) {
   console.info(`${TAG}[足迹] ${line}`);
   beacon(`trace ${line}`);
   if (getDirectorConfig().debug_toast) {
-    toastr.info(line, `${TAG}足迹`, { timeOut: 10000 });
+    toastr.info(toastText(line, 200), `${TAG}足迹`, { timeOut: 10000 });
   }
   debugTrace = null;
 }
@@ -3493,24 +3652,61 @@ function recordAction(entry: { key: string; chat_id: string; floor: number; swip
     floor: entry.floor,
     swipe: entry.swipe,
     tool: entry.tool,
+    // 原始工具参数绝不入表 (旧数据里可能有, 新登记固定空串)
+    args: '',
     at: Date.now(),
     status: 'submitted',
     told: false,
   });
-  // 只保留最近 100 条; 被裁掉的旧动作由独立的在途有效性表兜底 (其回包不得复活媒体)
+  // 只保留最近 100 条: 优先淘汰"已告知"或"仍在 submitted"的旧条目, 尽量保留未告知的作废通知
   if (actionLog.actions.length > 100) {
-    actionLog.actions.splice(0, actionLog.actions.length - 100);
+    const excess = actionLog.actions.length - 100;
+    const removable: ActionEntry[] = [];
+    const protectedVoids: ActionEntry[] = [];
+    for (const a of actionLog.actions) {
+      if (a.status === 'void' && !a.told) protectedVoids.push(a);
+      else removable.push(a);
+    }
+    const drop = new Set<ActionEntry>(removable.slice(0, excess));
+    // 可淘汰的不够数时, 才动未告知的作废条目 (最旧的)
+    if (drop.size < excess) {
+      for (const a of protectedVoids) {
+        if (drop.size >= excess) break;
+        drop.add(a);
+      }
+    }
+    actionLog.actions = actionLog.actions.filter(a => !drop.has(a));
   }
   actionLogDirty = true;
   flushActionLog();
+}
+
+/**
+ * 同 swipe 正文被编辑重写/作废的代次: 第一次自动审阅用 `<楼>-<swipe>` (兼容 17 项门禁),
+ * 之后同一 swipe 再跑用 `<楼>-<swipe>-v<rev>`, 免得桥把新请求当成旧的幂等重放。
+ */
+const floorContentRev = new Map<string, number>();
+function bumpFloorContentRev(chatId: string, floor: number): number {
+  const key = `${chatId}:${floor}`;
+  const rev = (floorContentRev.get(key) ?? 0) + 1;
+  floorContentRev.set(key, rev);
+  if (floorContentRev.size > 400) {
+    const oldest = floorContentRev.keys().next().value;
+    if (typeof oldest === 'string' && oldest !== key) floorContentRev.delete(oldest);
+  }
+  return rev;
+}
+function getFloorContentRev(chatId: string, floor: number): number {
+  return floorContentRev.get(`${chatId}:${floor}`) ?? 0;
 }
 
 /** 作废某楼层的所有未作废动作; 返回本次作废的条目 (供告知导演) */
 function voidActionsFor(chatId: string, floor: number, reason: string): ActionEntry[] {
   // 首答前尚无动作可作废；此时先撤销正在审阅的正文，即使后来又切回相同文本也不能复活。
   if (activeReview?.chatId === chatId && activeReview.floor === floor) activeReview.invalidated = true;
-  // 无条件作废在途媒体 (独立于 actionLog 裁剪): 已在途的图/语音/歌回包一律丢弃
-  voidMediaFor(chatId, floor);
+  // 楼层代次 +1: 作废此前所有在途出图/配音/配乐回包; 之后新发起的演出用新代次, 正常执行与落盘
+  bumpFloorMediaGen(chatId, floor);
+  bumpFloorContentRev(chatId, floor);
   const hit = actionLog.actions.filter(
     a => a.chat_id === chatId && a.floor === floor && a.status === 'submitted',
   );
@@ -3586,7 +3782,7 @@ async function handleFloor(message_id: number, chat_id: string, opts?: { forceMa
     await handleFloorInner(message_id, chat_id, opts);
   } catch (error) {
     console.error(`${TAG}处理第 ${message_id} 楼时出错:`, error);
-    toastr.error(String((error as Error)?.message ?? error).slice(0, 300), `${TAG}处理出错`);
+    toastr.error(toastText((error as Error)?.message ?? error, 300), `${TAG}处理出错`);
   }
 }
 
@@ -3630,10 +3826,9 @@ async function handleFloorInner(message_id: number, chat_id: string, opts?: { fo
     console.info(`${TAG}第 ${message_id} 楼 (swipe ${swipe_id}) 已处理过, 跳过`);
     return;
   }
-
   console.info(`${TAG}第 ${message_id} 楼 (swipe ${swipe_id}) 已生成, 交给导演审阅…`);
   if (getDirectorConfig().debug_toast) {
-    toastr.info(`第 ${message_id} 楼 (swipe ${swipe_id})`, `${TAG}交给导演审阅`, { timeOut: 5000 });
+    toastr.info(toastText(`第 ${message_id} 楼 (swipe ${swipe_id})`), `${TAG}交给导演审阅`, { timeOut: 5000 });
   }
   // 阶段 3: 若有本聊天的未告知作废, 让导演知道楼被重写过; 通知送达成功后才销账
   const pendingVoid = peekUntoldVoid(chat_id);
@@ -3659,8 +3854,14 @@ async function handleFloorInner(message_id: number, chat_id: string, opts?: { fo
         `请阅读以下内容, 按你的判断调用工具 (nothing / show_image / play_music / speak; 有鲜活角色对白时优先调 speak 轻播一句 ≤20 字角色台词提示音; 信息不足可先查 get_story_context / get_character_info / get_outfit / get_wardrobe; 仅在场景明显切换时调 pick_palette):\n\n${text}`,
     },
   ];
-  // 自动首审 reqId 保留 `<楼>-<swipe>` (17 项门禁与桥幂等依赖); 手动重审带独立时间戳
-  const reqId = opts?.forceManual ? `${message_id}-${swipe_id}-m${Date.now()}` : `${message_id}-${swipe_id}`;
+  // 自动首审 reqId 首次保留 `<楼>-<swipe>` (17 项门禁与桥幂等依赖); 同一 swipe 被编辑重写后改用 `-v<rev>`;
+  // 手动重审带独立时间戳。同一轮网络重试仍由 postChatWithRetry 复用同一 request_id 与请求体。
+  const contentRev = getFloorContentRev(chat_id, message_id);
+  const reqId = opts?.forceManual
+    ? `${message_id}-${swipe_id}-m${Date.now()}`
+    : contentRev > 0
+      ? `${message_id}-${swipe_id}-v${contentRev}`
+      : `${message_id}-${swipe_id}`;
   const review = (activeReview = { chatId: chat_id, floor: message_id, invalidated: false });
   const sourceIsCurrent = () => {
     if (review.invalidated || disposed || !chatEpochOk(lease) || getCurrentChatIdSafe() !== chat_id) return false;
@@ -3675,6 +3876,7 @@ async function handleFloorInner(message_id: number, chat_id: string, opts?: { fo
     // 同一 swipe 重写会让旧 key 失效: 重跑前撤掉旧登记, 让新版本生成新 id 的媒体也能落地
     const accepted = await runDirectorRound(`${getSessionPrefix()}${chat_id}`, reqId, messages, sourceIsCurrent, lease);
     if (!accepted) { beacon(`stale ${reqId}`); return; }
+    // handled 分离失败/完成: 只有审阅成功才算"已处理", 失败后同一 swipe 仍可重新入队
     handled.add(key);
     if (pendingVoid) markVoidTold(pendingVoid.key);
   } finally {
@@ -3706,7 +3908,7 @@ function enqueueFloor(message_id: number, type: string) {
     .then(() => (chatEpochOk(lease) && !disposed ? errorCatched(handleFloor)(message_id, chat_id, { epoch: lease.epoch, swipe: queuedSwipe }) : undefined))
     .catch(error => {
       console.error(`${TAG}队列异常:`, error);
-      toastr.error(String(error).slice(0, 200), `${TAG}出错`);
+      toastr.error(toastText(error, 200), `${TAG}出错`);
     });
 }
 
@@ -3965,8 +4167,8 @@ function isDirectorVoiceUrlPlaying(playUrl: string): boolean {
   return !!playUrl && !!activeVoicePlayback && activeVoicePlayback.url === playUrl;
 }
 
-/** 手动重审在途状态: 入队时合并 — 同一楼连按只保留一次重审, 出队时按当时的聊天/楼/swipe 重新校验 */
-let manualReviewPending: { chatId: string; floor: number } | null = null;
+/** 手动重审在途集合: 只合并"同一聊天+同一楼+同 swipe+同 epoch"的重复点击; 不同楼层各自独立入队 */
+const manualReviewPending = new Set<string>();
 /** 手动重审: 不跳过去重 (出队时强制重审), 连按同一楼合并成一次 (不传 floor 时取当前聊天最新一条非用户楼层) */
 function manualReviewFloor(floor?: number) {
   try {
@@ -3995,36 +4197,38 @@ function manualReviewFloor(floor?: number) {
     }
     const msg = getChatMessages(targetFloor, { include_swipes: true })[0];
     if (!msg) {
-      toastr.warning(`找不到第 ${targetFloor} 楼`, TAG);
+      toastr.warning(toastText(`找不到第 ${targetFloor} 楼`), TAG);
       return;
     }
-    // 连按合并: 同一楼已在队列里就只提示, 不再重复排队
-    if (manualReviewPending && manualReviewPending.chatId === chatId && manualReviewPending.floor === targetFloor) {
-      toastr.info(`第 ${targetFloor} 楼已在重审队列里…`, TAG);
-      return;
-    }
-    manualReviewPending = { chatId, floor: targetFloor };
+    const swipeId = msg.swipe_id ?? 0;
     const reviewLease = bindChatEpoch();
-    toastr.info(`已请导演重新审阅第 ${targetFloor} 楼…`, TAG);
+    const pendingKey = `${chatId}:${targetFloor}:${swipeId}:${reviewLease.epoch}`;
+    // 连按合并: 同一个键 (同聊天同楼同 swipe 同 epoch) 已在队列里就只提示, 不再重复排队
+    if (manualReviewPending.has(pendingKey)) {
+      toastr.info(toastText(`第 ${targetFloor} 楼已在重审队列里…`), TAG);
+      return;
+    }
+    manualReviewPending.add(pendingKey);
+    toastr.info(toastText(`已请导演重新审阅第 ${targetFloor} 楼…`), TAG);
     queue = queue
       .then(() => {
-        const pending = manualReviewPending;
         try {
           // 出队时重新校验: 聊天已切、epoch 已变或该楼已不存在 (删楼) 就不再执行
-          if (!pending || !chatEpochOk(reviewLease) || disposed || getCurrentChatIdSafe() !== chatId) return;
+          if (!chatEpochOk(reviewLease) || disposed || getCurrentChatIdSafe() !== chatId) return;
           if (!getChatMessages(targetFloor, { include_swipes: true })[0]) return;
           return errorCatched(handleFloor)(targetFloor, chatId, { forceManual: true, epoch: reviewLease.epoch });
         } finally {
-          if (manualReviewPending === pending) manualReviewPending = null;
+          // 只删自己那个键: 别的楼层/别的 epoch 的排队不受影响
+          manualReviewPending.delete(pendingKey);
         }
       })
       .catch(error => {
         console.error(`${TAG}重审队列异常:`, error);
-        toastr.error(String(error).slice(0, 200), `${TAG}出错`);
+        toastr.error(toastText(String(error), 200), `${TAG}出错`);
       });
   } catch (error) {
     console.warn(`${TAG}重审楼层失败:`, error);
-    toastr.error(String((error as Error)?.message ?? error).slice(0, 200), TAG);
+    toastr.error(toastText(String((error as Error)?.message ?? error), 200), TAG);
   }
 }
 
@@ -4130,18 +4334,19 @@ $(() => {
   scheduleRestoreForChat();
   console.info(`${TAG}已加载 (阶段 1+3+只读工具), 会话前缀=${getSessionPrefix()}, 监听新楼中 (桥: ${BRIDGE_URL})`);
   if (getDirectorConfig().debug_toast) {
-    toastr.success(`导演出勤 (${getSessionPrefix() === 'dyt-dev-' ? '8000开发' : '正式'}), 剧情到了就叫!`, TAG);
+    toastr.success(toastText(`导演出勤 (${getSessionPrefix() === 'dyt-dev-' ? '8000开发' : '正式'}), 剧情到了就叫!`), TAG);
   }
   $(window).on('pagehide', () => {
-    // 本实例卸载: 作废全部在途任务与定时器, 停掉导演自己的播放, 清掉自己挂的楼层 UI (不碰重挂实例的)
-    disposeDirectorInstance();
-    clearRestoreTimers();
-    pendingBgm = null;
+    // 本实例卸载: 先停导演自己的音乐 (dispose 会清空 currentBgmState, 必须排在它前面),
+    // 再作废在途任务与定时器, 最后清掉自己挂的楼层 UI (不碰重挂实例的)
     try {
       if (currentBgmState) pauseAudio('bgm');
     } catch {
       /* ignore */
     }
+    disposeDirectorInstance();
+    clearRestoreTimers();
+    pendingBgm = null;
     currentBgmState = null;
     stopActiveVoicePlayback();
     cleanupOwnFloorUi();

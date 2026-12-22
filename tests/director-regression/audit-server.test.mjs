@@ -63,15 +63,16 @@ globalThis.Date = class extends orig {
   static now() { return ${FROZEN_MS}; }
 };
 const log = (x) => fs.appendFileSync(process.env.FIX_EVENTS, x + '\\n');
+const nativeFetch = globalThis.fetch;
 globalThis.fetch = async (raw, opts = {}) => {
   const u = new URL(raw);
   const body = typeof opts.body === 'string' ? opts.body : '';
   const json = (v, status = 200) => Response.json(v, {status});
   const line = (o) => JSON.stringify(o) + '\\n';
-  // 合法上游只有本机假图片服务与假豆包 TTS；任何别的绝对地址都是泄漏
-  if (u.pathname === '/v1/images/generations' || u.pathname === '/v1/images/edits') {
+  // 合法上游只有本机假图片服务与假豆包 TTS；任何别的绝对地址（含私网诱饵端口）都是泄漏
+  if (process.env.IMAGE_API_BASE && u.origin === process.env.IMAGE_API_BASE) {
     log('IMAGE ' + u.pathname);
-    return json({data: [{b64_json: process.env.FIX_PNG_B64}]});
+    return nativeFetch(raw, opts);
   }
   if (u.hostname === 'openspeech.bytedance.com' && u.pathname === '/api/v3/tts/unidirectional') {
     const rp = JSON.parse(body).req_params;
@@ -122,16 +123,49 @@ async function startFixture() {
   await fs.writeFile(stub, UPSTREAM_STUB);
 
   // 本机假图片上游（独立回环动态端口，不是业务网络）
+  // 支持 /redir：返回 302 跳到 ?to= 指定的地址，用来验证服务端不会顺着重定向摸到私网
   const imageUpstream = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', c => chunks.push(c));
     req.on('end', () => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      if (url.pathname === '/redir') {
+        const target = url.searchParams.get('to') || '';
+        res.writeHead(302, {Location: target});
+        res.end();
+        return;
+      }
+      const json = {data: [{b64_json: PNG_1PX.toString('base64')}]};
+      const body = Buffer.concat(chunks).toString('utf8');
+      let parsed = null;
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        parsed = null;
+      }
+      // 测试可通过 subject 里嵌入 FIXTURE-URL:<地址> 让上游改回「第三方直链」
+      // （subject 会出现在 upstreamBody.prompt 里；用 subject 而非 prompt 是为了不被任何改写规则吃掉）
+      const marker = String(parsed?.prompt ?? parsed?.subject ?? '').match(/FIXTURE-URL:(https?:\/\/[A-Za-z0-9.:/?=&_%-]+)/);
+      if (marker) json.data[0] = {url: marker[1]};
       res.writeHead(200, {'Content-Type': 'application/json'});
-      res.end(JSON.stringify({data: [{b64_json: PNG_1PX.toString('base64')}]}));
+      res.end(JSON.stringify(json));
     });
   });
   imageUpstream.listen(0, '127.0.0.1');
   await once(imageUpstream, 'listening');
+  const imageUpstreamBase = `http://127.0.0.1:${imageUpstream.address().port}`;
+
+  // 私网诱饵：任何命中都说明服务端（或它的重定向跟随）摸到了本不该访问的地址
+  const secretHits = {count: 0, paths: []};
+  const secretSrv = http.createServer((req, res) => {
+    secretHits.count += 1;
+    secretHits.paths.push(req.url || '');
+    res.writeHead(200, {'Content-Type': 'image/png'});
+    res.end(PNG_1PX);
+  });
+  secretSrv.listen(0, '127.0.0.1');
+  await once(secretSrv, 'listening');
+  const secretBase = `http://127.0.0.1:${secretSrv.address().port}`;
 
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
@@ -147,8 +181,9 @@ async function startFixture() {
       DIRECTOR_ASSETS_DIR: path.join(dir, 'assets'),
       ST_VOICE_SETTINGS: path.join(dir, 'local-settings.json'),
       DOUBAO_TTS_API_KEY: 'synthetic-only-not-a-key',
-      IMAGE_API_BASE: `http://127.0.0.1:${imageUpstream.address().port}`,
+      IMAGE_API_BASE: imageUpstreamBase,
       IMAGE_MODEL: 'fixture-image-model',
+      JUDGE_MODEL: 'fixture-judge-model',
       IMAGE_API_KEY: 'synthetic-only-image-key',
       DIRECTOR_ALLOWED_ORIGINS: EXTRA_ORIGIN,
       FIX_EVENTS: events,
@@ -177,11 +212,17 @@ async function startFixture() {
     port,
     child,
     logs: () => logs,
+    imageUpstreamBase,
+    secretBase,
+    secretHits,
+    palettesPath: path.join(toolsDir, 'palettes.json'),
+    outDirector: path.join(dir, 'out', 'director'),
     readEvents: async () => (await fs.readFile(events, 'utf8')).split('\n').filter(Boolean),
     stop: async () => {
       child.kill();
       await Promise.race([once(child, 'exit'), new Promise(r => setTimeout(r, 2000))]);
       await new Promise(r => imageUpstream.close(r));
+      await new Promise(r => secretSrv.close(r));
       await fs.rm(dir, {recursive: true, force: true});
     },
   };
@@ -455,3 +496,70 @@ test('TTS 同秒同楼同机位并发不覆盖（各自回读到最初字节）'
   assert.ok(ev.includes('TTS 并发样本甲'));
   assert.ok(!ev.some(l => l.startsWith('ESCAPED')), 'TTS 不得打到真实豆包接口');
 });
+
+test('第三方图片直链与 302 重定向都不许摸到私网（P1-06）', async () => {
+  const secretUrl = `${fx.secretBase}/secret.png`;
+  const hex = ['#111111', '#222222', '#333333'];
+  assert.ok(hex.length === 3);
+
+  const direct = await post(fx.base, '/api/generate-image', {
+    subject: `FIXTURE-URL:${secretUrl}`,
+    prompt: '合成直链',
+    floor: 51,
+    swipe: 1,
+  });
+  assert.equal(direct.status, 502, `第三方直链指向私网必须被拒: ${direct.status} ${direct.text}`);
+  assert.equal(direct.json?.ok, false);
+
+  const redirect = await post(fx.base, '/api/generate-image', {
+    subject: `FIXTURE-URL:${fx.imageUpstreamBase}/redir?to=${encodeURIComponent(secretUrl)}`,
+    prompt: '合成重定向',
+    floor: 52,
+    swipe: 1,
+  });
+  assert.equal(redirect.status, 502, `302 跳私网必须被拒: ${redirect.status} ${redirect.text}`);
+  assert.equal(fx.secretHits.count, 0, `私网诱饵不该被命中，实际 ${JSON.stringify(fx.secretHits.paths)}`);
+});
+
+test('色卡库 200 上限与损坏文件防覆盖（P2-07 + P2-08）', async () => {
+  const hex = ['#111111', '#222222', '#333333'];
+  const bulk = {
+    version: 1,
+    palettes: Array.from({length: 200}, (_, i) => ({id: `bulk_${i}`, name: `批量 ${i}`, moods: [], hex_colors: hex, provenance: {source: 'fixture'}})),
+  };
+  await fs.writeFile(fx.palettesPath, `${JSON.stringify(bulk)}\n`, 'utf8');
+
+  const overflow = await post(fx.base, '/api/palettes/save', {id: 'bulk_new_201', name: '第 201 套', hex_colors: hex});
+  assert.equal(overflow.status, 400, `库满时新增第 201 套必须 400，实际 ${overflow.status}: ${overflow.text}`);
+  assert.equal(overflow.json?.error, 'palette_library_full');
+
+  const update = await post(fx.base, '/api/palettes/save', {id: 'bulk_7', name: '改名后的第 7 套', hex_colors: hex});
+  assert.equal(update.status, 200, `库满时更新既有条目仍应成功: ${update.status} ${update.text}`);
+
+  const sentinel = '{ "palettes": [ BROKEN SENTINEL ';
+  await fs.writeFile(fx.palettesPath, sentinel, 'utf8');
+  const corrupt = await post(fx.base, '/api/palettes/save', {id: 'audit_after_corrupt', name: '不该写入', hex_colors: hex});
+  assert.equal(corrupt.status, 500, `色卡库损坏时必须 500，实际 ${corrupt.status}: ${corrupt.text}`);
+  const after = await fs.readFile(fx.palettesPath, 'utf8');
+  assert.equal(after, sentinel, '损坏的色卡库不得被空库覆盖');
+});
+
+test('视觉裁判的空占位下标不被误判成第 0 张（P2-11）', async () => {
+  await fs.mkdir(fx.outDirector, {recursive: true});
+  const shot1 = 'judge-fixture-1.png';
+  const shot2 = 'judge-fixture-2.png';
+  await fs.writeFile(path.join(fx.outDirector, shot1), PNG_1PX);
+  await fs.writeFile(path.join(fx.outDirector, shot2), PNG_1PX);
+  const judged = await post(fx.base, '/api/judge-shots', {
+    subject: '合成裁判',
+    filenames: ['', shot1, shot2],
+    cam_names: ['空', '机位1', '机位2'],
+  });
+  assert.equal(judged.status, 200, judged.text);
+  assert.equal(judged.json?.ok, true);
+  assert.ok(
+    judged.json.winner === 1 || judged.json.winner === 2,
+    `winner 必须是真实机位 1 或 2，实际 ${judged.json.winner}（${judged.text}）`,
+  );
+});
+

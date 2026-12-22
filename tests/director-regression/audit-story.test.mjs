@@ -295,6 +295,8 @@ async function bootPage({code, kind, chatId = 'room-a', floors = {}, scriptVars 
     ttsReply: null,
     wardrobeHeld: null,
     wardrobeCalls: 0,
+    paletteCalls: [],
+    toolResults: [], // 桥每轮回填的 role:'tool' 内容（用于断言工具真实执行结果）
     server: null,
   };
 
@@ -325,6 +327,10 @@ async function bootPage({code, kind, chatId = 'room-a', floors = {}, scriptVars 
         const body = await readJson(req);
         const id = String(body?.host_session?.request_id ?? '');
         state.bridgeSeq.push({id, content: String(body?.messages?.at(-1)?.content ?? '')});
+        // 回填回合（request_id 带 -rN）里最后一条是 role:'tool'：记下工具真实执行结果
+        for (const msg of Array.isArray(body?.messages) ? body.messages : []) {
+          if (msg?.role === 'tool') state.toolResults.push(String(msg.content ?? ''));
+        }
         const reply = state.bridgeReplies[id] ?? state.bridgeReplies['*'] ?? {choices: [{message: {role: 'assistant', content: 'done'}}]};
         if (state.held.has(id)) {
           await new Promise(resolve => {
@@ -345,6 +351,18 @@ async function bootPage({code, kind, chatId = 'room-a', floors = {}, scriptVars 
         }
         const name = `f${body.floor}_s${body.swipe}_${state.ttsCalls.length}.mp3`;
         return send(200, {ok: true, audio_url: `${origin}/out/director/tts/${encodeURIComponent(name)}`, filename: name});
+      }
+      if (url.pathname === '/api/sakuga-palette') {
+        const body = await readJson(req);
+        state.paletteCalls.push(body);
+        return send(200, {
+          ok: true,
+          palette_id: 'seed_sunny',
+          name: '晴天',
+          custom_style: 'style',
+          hex_colors: ['#112233', '#445566', '#778899'],
+          provenance: {},
+        });
       }
       if (url.pathname === '/api/generate-image') {
         const body = await readJson(req);
@@ -926,3 +944,192 @@ test('A→B：A 的在途出图与换装在切到 B 后不得写进 B', async ()
   assert.equal(aOutfits['fixture-char'] ?? aOutfits['测试角色'], undefined, '切聊天后 A 的过期换装也不得回写');
   assert.deepEqual(state.pageErrors, []);
 });
+
+test('swipe 到新分支后新演出照常执行并各自落盘（P0-01）', async () => {
+  const t0 = '第一分支的正文。';
+  const t1 = '第二分支的新正文。';
+  const page = await openPage({
+    floors: {1: {role: 'assistant', message: t0, swipes: [t0], swipe_id: 0}},
+    scriptVars: {'导演台设置': {image_enabled: true, bgm_enabled: true, tts_enabled: true, debug_toast: false, camera_count: 1}},
+  });
+  const {state} = page;
+  await page.until(() => page.hasHandler('message_received'), 'message_received 监听');
+
+  const perform = tag =>
+    toolReply(['show_image', {subject: `合成画面 ${tag}`, prompt: `画面 ${tag}`}], ['speak', {character: '合成角色', line: `台词 ${tag}`}]);
+  // swipe 切换后楼层被重写，request_id 会带版本后缀（1-1-vN），所以按前缀匹配
+  state.bridgeReplies['1-0'] = perform('A');
+  state.bridgeReplies['1-1'] = perform('B');
+  state.bridgeReplies['1-1-v1'] = perform('B');
+  state.bridgeReplies['*'] = finalReply('完成');
+
+  await page.fire('message_received', 1, 'normal');
+  await page.until(() => state.imageCalls.length >= 1 && state.ttsCalls.length >= 1, 'swipe0 的出图与配音');
+  await page.until(() => Boolean(state.chatVars['导演台楼层语音索引']?.['room-a']?.['1:0']), 'swipe0 语音落盘');
+
+  // 切到 swipe 1：旧 swipe 的动作作废，但绝不能把该楼新演出永久拉黑
+  state.rows[1].swipe_id = 1;
+  state.rows[1].swipes = [t0, t1];
+  state.rows[1].message = t1;
+  await page.fire('message_swiped', 1);
+  await page.fire('message_received', 1, 'normal');
+
+  await page.until(() => state.imageCalls.length >= 2 && state.ttsCalls.length >= 2, 'swipe1 的新出图与配音');
+  await page.until(() => Boolean(state.chatVars['导演台楼层语音索引']?.['room-a']?.['1:1']), 'swipe1 语音落盘');
+  const newBranch = state.bridgeSeq.filter(x => /^1-1(?:-v\d+)?$/.test(x.id));
+  assert.equal(newBranch.length, 1, `新 swipe 应只审一次，实际 ${JSON.stringify(state.bridgeSeq.map(x => x.id))}`);
+  assert.match(newBranch[0].content, /第二分支的新正文/, '新 swipe 请求应携带新分支正文');
+  assert.deepEqual(state.pageErrors, []);
+});
+
+test('同一 swipe 编辑重写用独立 -v<rev> 的 request_id（P1-05）', async () => {
+  const page = await openPage({
+    floors: {1: {role: 'assistant', message: '原始正文。', swipes: ['原始正文。'], swipe_id: 0}},
+    scriptVars: {'导演台设置': {image_enabled: true, bgm_enabled: true, tts_enabled: false, debug_toast: false, camera_count: 1}},
+  });
+  const {state} = page;
+  await page.until(() => page.hasHandler('message_received'), 'message_received 监听');
+  state.bridgeReplies['*'] = toolReply(['show_image', {subject: '合成画面', prompt: '画面'}]);
+  state.imageReply = () => ({ok: true, image_url: `${page.origin}/out/director/e.png`, filename: 'e.png'});
+
+  await page.fire('message_received', 1, 'normal');
+  await page.until(() => state.bridgeSeq.some(x => x.id === '1-0'), '首轮审阅请求');
+
+  // 同 swipe 下编辑正文（swipe_id 仍为 0），再重新触发
+  state.rows[1].message = '编辑后新正文。';
+  state.rows[1].swipes = ['编辑后新正文。'];
+  await page.fire('message_edited', 1);
+  await page.fire('message_received', 1, 'normal');
+
+  await page.until(() => state.bridgeSeq.some(x => /^1-0-v\d+$/.test(x.id)), '编辑后的独立 request_id');
+  const ids = state.bridgeSeq.map(x => x.id);
+  assert.ok(!ids.includes('1-0-m'), '编辑重写不该走手动重审分支');
+  assert.equal(ids.filter(id => id === '1-0').length, 1, '原 request_id 只应出现一次');
+  const revised = state.bridgeSeq.find(x => /^1-0-v\d+$/.test(x.id));
+  assert.match(revised.content, /编辑后新正文/, '编辑后的请求须携带最新正文');
+  assert.deepEqual(state.pageErrors, []);
+});
+
+test('导演主动 pick_palette 成功后色卡落库并回填 ok（P1-01）', async () => {
+  const page = await openPage({
+    floors: {1: {role: 'assistant', message: '黄昏过场的正文。', swipes: ['黄昏过场的正文。'], swipe_id: 0}},
+    scriptVars: {'导演台设置': {image_enabled: true, bgm_enabled: true, tts_enabled: false, debug_toast: false, camera_count: 1}},
+  });
+  const {state} = page;
+  await page.until(() => page.hasHandler('message_received'), 'message_received 监听');
+  state.bridgeReplies['1-0'] = toolReply(['pick_palette', {reason: '黄昏过渡', mood: '晴天'}]);
+  state.bridgeReplies['*'] = finalReply('完成');
+
+  await page.fire('message_received', 1, 'normal');
+  await page.until(() => Boolean(state.chatVars['导演台当前色卡']?.['room-a']), '色卡写入聊天变量');
+
+  const palette = state.chatVars['导演台当前色卡']['room-a'];
+  assert.equal(palette.palette_id, 'seed_sunny');
+  assert.deepEqual(palette.hex_colors, ['#112233', '#445566', '#778899']);
+  assert.ok(state.paletteCalls.length >= 1, '应真实请求过 /api/sakuga-palette');
+  // 回填是异步的（工具执行完才发下一轮），等它到达再断言
+  await page.until(() => state.toolResults.some(x => String(x).includes('seed_sunny')), '色卡 tool 结果回填');
+  const toolResults = state.toolResults.filter(x => String(x).includes('seed_sunny'));
+  assert.ok(toolResults.every(x => JSON.parse(x)?.ok === true), '回填结果必须 ok:true');
+  assert.deepEqual(state.pageErrors, []);
+});
+
+test('不同楼层连续手动重审不会被合并丢掉第二个（P1-02）', async () => {
+  const page = await openPage({
+    floors: {
+      1: {role: 'assistant', message: '第一楼正文。', swipes: ['第一楼正文。'], swipe_id: 0},
+      2: {role: 'assistant', message: '第二楼正文。', swipes: ['第二楼正文。'], swipe_id: 0},
+    },
+    scriptVars: {'导演台设置': {image_enabled: true, bgm_enabled: true, tts_enabled: false, debug_toast: false, camera_count: 1}},
+  });
+  const {state} = page;
+  await page.until(() => page.hasHandler('message_received'), 'message_received 监听');
+
+  state.held.set('1-0', () => {});
+  state.bridgeReplies['*'] = finalReply('完成');
+  await page.fire('message_received', 1, 'normal');
+  await page.until(() => state.bridgeSeq.some(x => x.id === '1-0'), '第 1 楼首轮请求');
+
+  // 第 1 楼首答仍在途时，连续给两楼各点一次重审
+  clickAction(page, 'review-floor', {floor: '1'});
+  clickAction(page, 'review-floor', {floor: '2'});
+  state.held.get('1-0')?.();
+
+  await page.until(() => state.bridgeSeq.some(x => /^1-0-m\d+$/.test(x.id)), '第 1 楼重审请求');
+  await page.until(() => state.bridgeSeq.some(x => /^2-0-m\d+$/.test(x.id)), '第 2 楼重审请求');
+  const ids = state.bridgeSeq.map(x => x.id);
+  assert.equal(ids.filter(id => /^1-0-m\d+$/.test(id)).length, 1, `第 1 楼只应重审一次: ${JSON.stringify(ids)}`);
+  assert.equal(ids.filter(id => /^2-0-m\d+$/.test(id)).length, 1, `第 2 楼只应重审一次: ${JSON.stringify(ids)}`);
+  const second = state.bridgeSeq.find(x => /^2-0-m\d+$/.test(x.id));
+  assert.match(second.content, /第二楼正文/, '第 2 楼重审应携带第 2 楼正文');
+  assert.deepEqual(state.pageErrors, []);
+});
+
+test('TTS 在途关开关 / A→B→A 都不让旧语音复活（P1-03 + P1-04）', async () => {
+  // (a) 语音已发出但未回包时关掉开关（再立刻开回来也不该复活）
+  const pageA = await openPage({
+    floors: {1: {role: 'assistant', message: '说一句台词的正文。', swipes: ['说一句台词的正文。'], swipe_id: 0}},
+    scriptVars: {'导演台设置': {image_enabled: true, bgm_enabled: true, tts_enabled: true, debug_toast: false, camera_count: 1}},
+  });
+  const a = pageA.state;
+  await pageA.until(() => pageA.hasHandler('message_received'), 'message_received 监听');
+  let releaseTtsA = null;
+  a.ttsReply = async body => {
+    await new Promise(resolve => {
+      releaseTtsA = resolve;
+    });
+    const name = `f${body.floor}_s${body.swipe}_late.mp3`;
+    return {ok: true, audio_url: `${pageA.origin}/out/director/tts/${encodeURIComponent(name)}`, filename: name};
+  };
+  a.bridgeReplies['1-0'] = toolReply(['speak', {character: '合成角色', line: '这句台词'}]);
+  a.bridgeReplies['*'] = finalReply('完成');
+
+  await pageA.fire('message_received', 1, 'normal');
+  await pageA.until(() => a.ttsCalls.length >= 1 && typeof releaseTtsA === 'function', '语音请求已发出且被卡住');
+  clickAction(pageA, 'toggle-config', {key: 'tts_enabled'});
+  assert.equal(a.scriptVars['导演台设置']?.tts_enabled, false, '开关应已关闭');
+  clickAction(pageA, 'toggle-config', {key: 'tts_enabled'});
+  assert.equal(a.scriptVars['导演台设置']?.tts_enabled, true, '再点一次应重新开启');
+  a.voicePillQueries = 0;
+  releaseTtsA();
+  await sleep(300);
+  const indexA = a.chatVars['导演台楼层语音索引']?.['room-a'] ?? {};
+  assert.equal(indexA['1:0'], undefined, `开关关过一轮后旧语音不得落盘: ${JSON.stringify(indexA)}`);
+  assert.equal(a.voicePillQueries, 0, '不得为过期语音去挂/查语音胶囊');
+  assert.deepEqual(a.pageErrors, []);
+
+  // (b) A → B → A：旧聊天里在途的语音回包不得复活
+  const pageB = await openPage({
+    floors: {1: {role: 'assistant', message: 'A 聊天的台词正文。', swipes: ['A 聊天的台词正文。'], swipe_id: 0}},
+    scriptVars: {'导演台设置': {image_enabled: true, bgm_enabled: true, tts_enabled: true, debug_toast: false, camera_count: 1}},
+  });
+  const b = pageB.state;
+  await pageB.until(() => pageB.hasHandler('message_received'), 'message_received 监听');
+  let releaseTtsB = null;
+  b.ttsReply = async body => {
+    await new Promise(resolve => {
+      releaseTtsB = resolve;
+    });
+    const name = `f${body.floor}_s${body.swipe}_stale.mp3`;
+    return {ok: true, audio_url: `${pageB.origin}/out/director/tts/${encodeURIComponent(name)}`, filename: name};
+  };
+  b.bridgeReplies['1-0'] = toolReply(['speak', {character: '合成角色', line: 'A 的台词'}]);
+  b.bridgeReplies['*'] = finalReply('完成');
+
+  await pageB.fire('message_received', 1, 'normal');
+  await pageB.until(() => b.ttsCalls.length >= 1 && typeof releaseTtsB === 'function', 'A 的语音请求已卡住');
+
+  b.chatId = 'room-b';
+  await pageB.fire('chat_changed', 'room-b');
+  b.chatId = 'room-a';
+  await pageB.fire('chat_changed', 'room-a');
+
+  b.voicePillQueries = 0;
+  releaseTtsB();
+  await sleep(300);
+  const indexB = b.chatVars['导演台楼层语音索引']?.['room-a'] ?? {};
+  assert.deepEqual(Object.keys(indexB), [], `A→B→A 后旧语音不得复活: ${JSON.stringify(indexB)}`);
+  assert.equal(b.voicePillQueries, 0, '回到 A 也不得为过期语音挂胶囊');
+  assert.deepEqual(b.pageErrors, []);
+});
+

@@ -711,14 +711,17 @@ function isSafeRemoteUrl(raw, { allowPrivate = false } = {}) {
   if (parsed.username || parsed.password) return false;
   if (allowPrivate) return true;
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (isLoopbackHost(host)) return false;
-  if (net.isIPv4(host)) {
-    const [a, b] = host.split('.').map(Number);
-    if (a === 10 || a === 0 || a === 127) return false;
+  if (host === 'localhost' || host === '::1' || host.endsWith('.localhost')) return false;
+  // 去前导 0 再判，防 127.000.000.001 一类写法绕过
+  const octets = host.split('.').map(part => Number(part.replace(/^0+(?=\d)/, '')));
+  if (octets.length === 4 && octets.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) {
+    const [a, b] = octets;
+    if (a === 127 || a === 0 || a === 10) return false;
     if (a === 172 && b >= 16 && b <= 31) return false;
     if (a === 192 && b === 168) return false;
     if (a === 169 && b === 254) return false;
     if (a === 100 && b >= 64 && b <= 127) return false;
+    return true;
   }
   if (net.isIPv6(host)) return false; // 字面量 IPv6 一律不收
   return true;
@@ -752,6 +755,65 @@ async function readBodyLimited(resp, maxBytes) {
   return Buffer.concat(chunks);
 }
 
+/** 3xx 重定向状态码 */
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * 拉取第三方（不可信）远端资源并返回字节：
+ * - 每一跳都过同一套安全边界：默认禁回环/RFC1918/链路本地/CGNAT/字面 IPv6/带凭据的 URL；
+ *   只有显式给 allowSameOriginBase 且与该基址同源（用户自己配置的本地模型服务）才放行私网。
+ * - redirect: 'manual'，最多 3 跳；跨源重定向同样要重新过边界，绝不因重定向落进私有网。
+ * - 实际读入字节统一走 readBodyLimited 卡上限。
+ */
+async function fetchSafeRemoteBytes(rawUrl, { maxBytes, timeoutMs = 30_000, headers = {}, allowSameOriginBase = '' } = {}) {
+  const baseOrigin = String(allowSameOriginBase || '').trim();
+  let allowedOrigin = '';
+  if (baseOrigin) {
+    try {
+      allowedOrigin = new URL(baseOrigin).origin;
+    } catch {
+      allowedOrigin = '';
+    }
+  }
+  const isAllowed = raw => {
+    let parsed;
+    try {
+      parsed = new URL(String(raw ?? ''));
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    // 唯一例外：与显式声明的本地模型服务「同源」（host+port 必须完全一致）
+    if (allowedOrigin && parsed.origin === allowedOrigin) return true;
+    return isSafeRemoteUrl(parsed.toString(), { allowPrivate: false });
+  };
+
+  let current = String(rawUrl ?? '');
+  for (let hop = 0; hop <= 3; hop++) {
+    if (!isAllowed(current)) throw Object.assign(new Error('远端地址不受信任'), { status: 400, blocked: true });
+    const resp = await fetch(current, {
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (REDIRECT_STATUSES.has(resp.status)) {
+      const location = resp.headers.get('location');
+      await resp.body?.cancel?.().catch?.(() => {});
+      if (hop === 3) throw new Error('重定向次数过多');
+      if (!location) throw new Error('重定向缺少目标');
+      current = new URL(location, current).toString();
+      continue;
+    }
+    if (!resp.ok) {
+      await resp.body?.cancel?.().catch?.(() => {});
+      throw Object.assign(new Error(`下载失败 HTTP ${resp.status}`), { status: resp.status });
+    }
+    return { bytes: await readBodyLimited(resp, maxBytes), finalUrl: current, status: resp.status };
+  }
+  throw new Error('重定向次数过多');
+}
+
 async function searchSakugaCandidates(queryTags) {
   const tags = pickWhitelistedSakugaTags(queryTags);
   if (!tags) throw new Error('标签不在白名单内');
@@ -778,13 +840,12 @@ async function extractPaletteFromPost(post, tmpDir) {
   const videoPath = path.join(tmpDir, `sakuga_${Number(post.id) || 'post'}.mp4`);
   const framePath = path.join(tmpDir, `sakuga_${Number(post.id) || 'post'}.png`);
   if (!post || !isSafeRemoteUrl(post.file_url)) throw new Error('视频地址不受信任');
-  const resp = await fetch(post.file_url, {
+  // 实际读入大小也要卡上限，不能只请 post.json 里声明的 file_size；重定向同样守在安全边界内
+  const { bytes: buf } = await fetchSafeRemoteBytes(post.file_url, {
+    maxBytes: SAKUGA_MAX_FILE_BYTES,
+    timeoutMs: 30_000,
     headers: { 'User-Agent': SAKUGA_USER_AGENT },
-    signal: AbortSignal.timeout(30_000),
   });
-  if (!resp.ok) throw new Error(`下载视频失败 HTTP ${resp.status}`);
-  // 实际读入大小也要卡上限，不能只信 post.json 里的 file_size
-  const buf = await readBodyLimited(resp, SAKUGA_MAX_FILE_BYTES);
   if (!buf.length) throw new Error('视频内容为空');
   await fsp.writeFile(videoPath, buf);
 
@@ -1301,12 +1362,13 @@ async function handleGenerateImage(req, res, isDryQuery) {
       imgBuf = Buffer.from(item.b64_json, 'base64');
       if (imgBuf.length > MAX_DOWNLOAD_BYTES) throw Object.assign(new Error('图片超过体积上限'), { status: 413 });
     } else if (item.url) {
-      // 直链来自上游第三方服务: 只允许 http(s)，且实际读入大小卡上限
-      const url = String(item.url);
-      if (!isSafeRemoteUrl(url, { allowPrivate: true })) throw new Error('图片地址不受信任');
-      const dl = await fetch(url, { signal: AbortSignal.timeout(60_000) });
-      if (!dl.ok) throw new Error(`下载图片失败 HTTP ${dl.status}`);
-      imgBuf = await readBodyLimited(dl, MAX_DOWNLOAD_BYTES);
+      // 直链来自上游第三方服务: 只允许 http(s)、禁私有网; 仅放行与本机模型服务同源的地址
+      const { bytes } = await fetchSafeRemoteBytes(String(item.url), {
+        maxBytes: MAX_DOWNLOAD_BYTES,
+        timeoutMs: 60_000,
+        allowSameOriginBase: IMAGE_API_BASE,
+      });
+      imgBuf = bytes;
     } else {
       throw new Error('响应缺少 b64_json 与 url');
     }
@@ -1697,9 +1759,10 @@ async function handleJudgeShots(req, res) {
   if (!read.ok) return;
   const body = read.body;
   const subject = String(body?.subject ?? '').trim();
-  const rawFiles = Array.isArray(body?.filenames) ? body.filenames.map(x => String(x ?? '').trim()).filter(Boolean) : [];
+  // 保留原数组长度与空位：下标必须与 camNames 对齐，不能把空项过滤掉后再压缩
+  const rawFiles = Array.isArray(body?.filenames) ? body.filenames.map(x => String(x ?? '').trim()) : [];
   const camNames = Array.isArray(body?.cam_names) ? body.cam_names.map(x => String(x ?? '').trim()) : [];
-  if (rawFiles.length < 2) {
+  if (rawFiles.filter(Boolean).length < 2) {
     sendJson(res, 200, { ok: true, winner: 0, fallback: true, reason: '候选不足 2 张，默认第 1 张' });
     return;
   }
@@ -1708,7 +1771,7 @@ async function handleJudgeShots(req, res) {
   // 过滤后保留原始下标：淘汰一张也不能让机位名错位
   for (let srcIdx = 0; srcIdx < rawFiles.length && validFiles.length < 3; srcIdx++) {
     const fn = rawFiles[srcIdx];
-    if (typeof fn !== 'string' || !/^[A-Za-z0-9._-]+$/.test(fn)) continue;
+    if (!fn || !/^[A-Za-z0-9._-]+$/.test(fn)) continue;
     const abs = path.resolve(OUT_DIRECTOR_DIR, fn);
     if (!abs.startsWith(OUT_DIRECTOR_DIR + path.sep) || !fs.existsSync(abs)) continue;
     if (!fs.statSync(abs).isFile()) continue;
@@ -2159,18 +2222,41 @@ async function handlePalettesSave(req, res, body) {
   await withPalettesLock(async () => {
     try {
       let lib;
+      let raw;
       try {
-        lib = JSON.parse(await fsp.readFile(PALETTES_JSON, 'utf8'));
-      } catch {
+        raw = await fsp.readFile(PALETTES_JSON, 'utf8');
+      } catch (error) {
+        // 只有「文件不存在」才允许建新库；其它 I/O 错误一律失败，绝不拿空库覆盖
+        if (error?.code !== 'ENOENT') {
+          console.error(`${LOG_PREFIX} [色卡] 读取色卡库失败:`, publicErrorMessage(error, '读取失败'));
+          sendJson(res, 500, { ok: false, error: 'palettes_read_failed', message: '读取色卡库失败，已放弃保存' });
+          return;
+        }
+      }
+      if (raw !== undefined) {
+        try {
+          lib = JSON.parse(raw);
+        } catch (error) {
+          // 已有文件但内容损坏：必须失败，绝不能用空库把它盖掉
+          console.error(`${LOG_PREFIX} [色卡] 色卡库内容损坏:`, publicErrorMessage(error, '解析失败'));
+          sendJson(res, 500, { ok: false, error: 'palettes_read_failed', message: '色卡库内容损坏，已放弃保存以免覆盖' });
+          return;
+        }
+        if (!lib || typeof lib !== 'object' || Array.isArray(lib)) {
+          console.error(`${LOG_PREFIX} [色卡] 色卡库结构异常, 已放弃保存`);
+          sendJson(res, 500, { ok: false, error: 'palettes_read_failed', message: '色卡库结构异常，已放弃保存以免覆盖' });
+          return;
+        }
+      } else {
         lib = { version: 1, palettes: [] };
       }
-      if (!lib || typeof lib !== 'object' || Array.isArray(lib)) lib = { version: 1, palettes: [] };
       const list = Array.isArray(lib.palettes) ? lib.palettes : [];
-      if (list.length > 200 && !list.some(p => p?.id === entry.id)) {
+      const idx = list.findIndex(p => p?.id === entry.id);
+      // 严格上限：已满 200 套时只允许更新既有条目，绝不写入第 201 套
+      if (idx < 0 && list.length >= 200) {
         sendJson(res, 400, { ok: false, error: 'palette_library_full', message: '色卡库已满（上限 200 套）' });
         return;
       }
-      const idx = list.findIndex(p => p?.id === entry.id);
       if (idx >= 0) list[idx] = entry;
       else list.push(entry);
       lib.palettes = list;
