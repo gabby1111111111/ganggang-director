@@ -700,10 +700,34 @@ function pickWhitelistedSakugaTags(requested) {
   return SAKUGA_TAG_WHITELIST.has(value) ? value : '';
 }
 
+/** 将 IPv6 字符串展开为 8 个 16-bit 段（支持 :: 压缩与末尾点分 IPv4 映射形式）。 */
+function parseIpv6Groups(ip) {
+  if (!ip || ip.includes('%') || !net.isIPv6(ip)) return null;
+  let normalized = ip;
+  const lastColon = normalized.lastIndexOf(':');
+  const tail = normalized.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const octets = tail.split('.').map(part => (/^\d{1,3}$/.test(part) ? Number(part) : NaN));
+    if (octets.length !== 4 || !octets.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = normalized.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - left.length - right.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const parts = [...left, ...Array(missing).fill('0'), ...right];
+  const groups = parts.map(part => (/^[0-9a-f]{1,4}$/.test(part) ? parseInt(part, 16) : NaN));
+  return groups.length === 8 && groups.every(n => Number.isInteger(n) && n >= 0 && n <= 0xffff) ? groups : null;
+}
+
 /**
  * 纯函数：判断一个 IP 字面地址是否安全（可被外部下载命中）。
- * - 所有 IPv6 字面地址一律拒绝；
- * - IPv4 拒绝 127/8、10/8、0/8、172.16/12、192.168/16、169.254/16、100.64/10，以及 >=224 的组播/保留段。
+ * - IPv6 仅放行公网单播（2000::/3），拒绝未指定/回环/ULA/链路本地/组播/文档/隧道段，并对 IPv4 映射/NAT64 段按 IPv4 规则二次校验；
+ * - IPv4 拒绝 127/8、0/8、10/8、172.16/12、192.168/16、169.254/16、100.64/10，以及 >=224 的组播/保留段。
  */
 function isSafeIpAddress(ip) {
   const value = String(ip ?? '')
@@ -711,7 +735,23 @@ function isSafeIpAddress(ip) {
     .toLowerCase()
     .replace(/^\[|\]$/g, '');
   if (!value) return false;
-  if (value.includes(':')) return false; // 任何 IPv6 字面地址都不收（含 ::1 / ::ffff:127.0.0.1）
+  if (value.includes(':')) {
+    const g = parseIpv6Groups(value);
+    if (!g) return false;
+    if (g.every(x => x === 0) || (g.slice(0, 7).every(x => x === 0) && g[7] === 1)) return false;
+    const isV4Mapped = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff;
+    const isV4Compat = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+    const isNat64 = g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+    if (isV4Mapped || isV4Compat || isNat64) {
+      return isSafeIpAddress(`${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`);
+    }
+    if ((g[0] & 0xfe00) === 0xfc00) return false;
+    if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return false;
+    if ((g[0] & 0xff00) === 0xff00) return false;
+    if (g[0] === 0x2001 && (g[1] === 0x0db8 || g[1] === 0x0000)) return false;
+    if (g[0] === 0x2002) return false;
+    return (g[0] & 0xe000) === 0x2000;
+  }
   const octets = value.split('.').map(part => (/^\d{1,3}$/.test(part) ? Number(part) : NaN));
   if (octets.length !== 4 || !octets.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) return false;
   const [a, b] = octets;

@@ -57,11 +57,35 @@ function freePort() {
 }
 
 const UPSTREAM_STUB = `import fs from 'node:fs';
+import dnsPromises from 'node:dns/promises';
 const orig = Date;
 globalThis.Date = class extends orig {
   constructor(...args) { super(...(args.length ? args : [${FROZEN_MS}])); }
   static now() { return ${FROZEN_MS}; }
 };
+const origLookup = dnsPromises.lookup.bind(dnsPromises);
+const FAKE_DNS = {
+  'dualstack-public.example': [
+    {address: '104.21.1.2', family: 4},
+    {address: '2606:4700::6815:102', family: 6},
+  ],
+  'dualstack-private-v6.example': [
+    {address: '104.21.1.2', family: 4},
+    {address: 'fc00::1', family: 6},
+  ],
+  'dualstack-mapped-loopback.example': [
+    {address: '104.21.1.2', family: 4},
+    {address: '::ffff:127.0.0.1', family: 6},
+  ],
+};
+dnsPromises.lookup = async (host, opts) => {
+  const key = String(host ?? '').toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(FAKE_DNS, key)) {
+    return opts && opts.all ? FAKE_DNS[key] : FAKE_DNS[key][0];
+  }
+  return origLookup(host, opts);
+};
+const PNG_FIXTURE = Buffer.from('${PNG_1PX.toString('base64')}', 'base64');
 const log = (x) => fs.appendFileSync(process.env.FIX_EVENTS, x + '\\n');
 const nativeFetch = globalThis.fetch;
 globalThis.fetch = async (raw, opts = {}) => {
@@ -69,6 +93,10 @@ globalThis.fetch = async (raw, opts = {}) => {
   const body = typeof opts.body === 'string' ? opts.body : '';
   const json = (v, status = 200) => Response.json(v, {status});
   const line = (o) => JSON.stringify(o) + '\\n';
+  if (u.hostname === 'dualstack-public.example' && u.pathname === '/pic.png') {
+    log('DUALSTACK_PUBLIC ' + u.pathname);
+    return new Response(PNG_FIXTURE, {status: 200, headers: {'content-type': 'image/png'}});
+  }
   // 合法上游只有本机假图片服务与假豆包 TTS；任何别的绝对地址（含私网诱饵端口）都是泄漏
   if (process.env.IMAGE_API_BASE && u.origin === process.env.IMAGE_API_BASE) {
     log('IMAGE ' + u.pathname);
@@ -608,4 +636,31 @@ test('色卡库合法 JSON 但 palettes 结构异常时返 500 且不覆盖原�
   assert.equal(res.status, 500, `结构异常时必须 500，实际 ${res.status}: ${res.text}`);
   const after = await fs.readFile(fx.palettesPath, 'utf8');
   assert.equal(after, badShape, '结构异常的色卡库文件不得被覆盖');
+});
+
+test('双栈公网域名（含公网 IPv6 AAAA）可正常下载，混入私网/映射回环 IPv6 仍被拦截', async () => {
+  const okRes = await post(fx.base, '/api/generate-image', {
+    subject: 'FIXTURE-URL:https://dualstack-public.example/pic.png',
+    prompt: '双栈公网图片',
+    floor: 55,
+    swipe: 1,
+  });
+  assert.equal(okRes.status, 200, `双栈公网域名不应被 IPv6 DNS 校验误杀: ${okRes.status} ${okRes.text}`);
+  assert.equal(okRes.json?.ok, true);
+
+  for (const [label, host, floor] of [
+    ['私网 ULA IPv6', 'dualstack-private-v6.example', 56],
+    ['IPv4 映射回环 IPv6', 'dualstack-mapped-loopback.example', 57],
+  ]) {
+    const blocked = await post(fx.base, '/api/generate-image', {
+      subject: `FIXTURE-URL:https://${host}/pic.png`,
+      prompt: label,
+      floor,
+      swipe: 1,
+    });
+    assert.equal(blocked.status, 502, `${label} 必须被拦截: ${blocked.status} ${blocked.text}`);
+    assert.equal(blocked.json?.ok, false);
+  }
+  const escaped = (await fx.readEvents()).filter(l => l.startsWith('ESCAPED'));
+  assert.deepEqual(escaped, [], `被拦截的私网 IPv6 域名不得发出实际 fetch: ${escaped.join(' / ')}`);
 });
