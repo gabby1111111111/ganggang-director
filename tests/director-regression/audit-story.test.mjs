@@ -1286,3 +1286,34 @@ test('等响应期间关掉再开回 TTS，旧 speak 决策不执行（P1-03）'
   assert.deepEqual(Object.keys(state.chatVars['导演台楼层语音索引']?.['room-a'] ?? {}), [], '不得写入语音索引');
   assert.deepEqual(state.pageErrors, []);
 });
+
+test('同楼编辑 swipe 0 后切到全新 swipe 1，新 swipe 首审保留 <楼>-1 而不带走旧 swipe 版本号', async () => {
+  const page = await openPage({
+    floors: {1: {role: 'assistant', message: '初稿正文。', swipes: ['初稿正文。'], swipe_id: 0}},
+    scriptVars: {'导演台设置': {image_enabled: true, bgm_enabled: true, tts_enabled: true, debug_toast: false, camera_count: 1}},
+  });
+  const {state} = page;
+  await page.until(() => page.hasHandler('message_received'), 'message_received 监听');
+
+  state.bridgeReplies['*'] = finalReply('完成');
+  await page.fire('message_received', 1, 'normal');
+  await page.until(() => state.bridgeSeq.some(x => x.id === '1-0'), 'swipe 0 首审完成');
+
+  // 编辑 swipe 0 触发作废与版本递增
+  state.rows[1].message = '改写后的正文。';
+  state.rows[1].swipes[0] = '改写后的正文。';
+  await page.fire('message_edited', 1);
+  await page.fire('message_received', 1, 'normal');
+  await page.until(() => state.bridgeSeq.some(x => /^1-0-v\d+$/.test(x.id)), 'swipe 0 改写后带 -v<rev>');
+
+  // 切到从未审过的 swipe 1：首审必须保留 1-1，不得继承 swipe 0 的 -v<rev>
+  state.rows[1].swipes.push('全新分支正文。');
+  state.rows[1].swipe_id = 1;
+  state.rows[1].message = '全新分支正文。';
+  await page.fire('message_swiped', 1);
+  await page.fire('message_received', 1, 'swipe');
+  await page.until(() => state.bridgeSeq.some(x => x.id.startsWith('1-1')), 'swipe 1 请求已发出');
+  const swipe1Ids = state.bridgeSeq.filter(x => x.id.startsWith('1-1')).map(x => x.id);
+  assert.equal(swipe1Ids[0], '1-1', `全新 swipe 1 首审应为 1-1，实际 ${JSON.stringify(swipe1Ids)}`);
+  assert.deepEqual(state.pageErrors, []);
+});

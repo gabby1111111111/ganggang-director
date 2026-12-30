@@ -3742,11 +3742,15 @@ function getMinUnusedRevFromActionLog(chatId: string, floor: number, swipe?: num
   }
   return min;
 }
-function getFloorContentRev(chatId: string, floor: number, swipe?: number): number {
-  return Math.max(floorContentRev.get(`${chatId}:${floor}`) ?? 0, getMinUnusedRevFromActionLog(chatId, floor, swipe));
+function floorContentRevKey(chatId: string, floor: number, swipe: number): string {
+  return `${chatId}:${floor}:${swipe}`;
 }
-function bumpFloorContentRev(chatId: string, floor: number, swipe?: number): number {
-  const key = `${chatId}:${floor}`;
+function getFloorContentRev(chatId: string, floor: number, swipe?: number): number {
+  const memRev = typeof swipe === 'number' ? floorContentRev.get(floorContentRevKey(chatId, floor, swipe)) ?? 0 : 0;
+  return Math.max(memRev, getMinUnusedRevFromActionLog(chatId, floor, swipe));
+}
+function bumpFloorContentRev(chatId: string, floor: number, swipe: number): number {
+  const key = floorContentRevKey(chatId, floor, swipe);
   const rev = getFloorContentRev(chatId, floor, swipe) + 1;
   floorContentRev.set(key, rev);
   if (floorContentRev.size > 400) {
@@ -3762,10 +3766,17 @@ function voidActionsFor(chatId: string, floor: number, reason: string): ActionEn
   if (activeReview?.chatId === chatId && activeReview.floor === floor) activeReview.invalidated = true;
   // 楼层代次 +1: 作废此前所有在途出图/配音/配乐回包; 之后新发起的演出用新代次, 正常执行与落盘
   bumpFloorMediaGen(chatId, floor);
-  bumpFloorContentRev(chatId, floor);
   const hit = actionLog.actions.filter(
     a => a.chat_id === chatId && a.floor === floor && a.status === 'submitted',
   );
+  // 按 swipe 精确递增内容代次: 仅递增受影响的 swipe，避免污染全新未审 swipe 的首次 `<楼>-<swipe>` reqId
+  const affectedSwipes = new Set<number>();
+  for (const a of hit) affectedSwipes.add(a.swipe);
+  if (reason !== 'swipe 切换') {
+    const liveSwipe = getLiveFloorSwipe(floor);
+    if (typeof liveSwipe === 'number') affectedSwipes.add(liveSwipe);
+  }
+  for (const sw of affectedSwipes) bumpFloorContentRev(chatId, floor, sw);
   beacon(`void ${floor} ${reason} hit=${hit.length} mem=${actionLog.actions.length} chat=${String(chatId).slice(0, 10)}`);
   for (const a of hit) {
     a.status = 'void';
